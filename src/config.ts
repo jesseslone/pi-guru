@@ -59,9 +59,16 @@ interface RawConfig {
 	judgeFacts?: unknown;
 }
 
-/** Judge defaults for a fresh install: off, and — if ever enabled — the safest threshold. */
-export const DEFAULT_JUDGE_MODE: JudgeMode = "advise";
-export const DEFAULT_JUDGE_THRESHOLD: Threshold = "low";
+/**
+ * Judge defaults for a fresh install: the judge runs in `auto` and approves up to `medium` risk,
+ * gating anything higher (a high verdict, or a deterministic floor, always gates). Interactively
+ * this is a quiet default — the person sees each auto-approval in scrollback and can change it with
+ * `/judge` or the gate menu. Unattended runs (no UI) tighten it: the threshold drops to `low` and a
+ * tripped circuit breaker falls back to advise (which, with no UI, blocks and hands off). Paired
+ * with `DEFAULT_LEVEL = "off"`, so explanations are opt-in rather than the default noise.
+ */
+export const DEFAULT_JUDGE_MODE: JudgeMode = "auto";
+export const DEFAULT_JUDGE_THRESHOLD: Threshold = "medium";
 /** The layout production has always sent; the alternatives are a benchmark opt-in. */
 export const DEFAULT_JUDGE_LAYOUT: JudgeLayout = "current";
 /** The judge prompt version production sends unless config names another. */

@@ -39,7 +39,7 @@ _Avoid_: explanation (reserved for the Explain choice on a gate), log line
 ## Judge
 
 **Judge**:
-A model call, on the session model with its own system prompt over the transcript, that rates a change call before the gate. Advise by default.
+A model call, on the session model with its own system prompt over the transcript, that rates a change call before the gate. Auto by default, approving up to medium risk; tightened to low, and dropped to advise if it keeps approving, when no one is watching.
 _Avoid_: classifier, auto mode, guardian, reviewer
 
 **Judge mode**:

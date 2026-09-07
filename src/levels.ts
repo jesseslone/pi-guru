@@ -24,8 +24,11 @@ export const SPOKEN_LEVELS: readonly SpokenLevel[] = ["fundamental", "intermedia
 /** Every level, including `off` — for command validation and config parsing. */
 export const ALL_LEVELS: readonly ExplanationLevel[] = [...SPOKEN_LEVELS, "off"];
 
-/** A fresh install explains at intermediate. */
-export const DEFAULT_LEVEL: ExplanationLevel = "intermediate";
+/**
+ * A fresh install keeps explanations off, so the judge handles routine calls quietly. Turn them on
+ * to learn what commands do: `/explain-level intermediate` (or fundamental / technical).
+ */
+export const DEFAULT_LEVEL: ExplanationLevel = "off";
 
 /** Narrow an arbitrary value to an ExplanationLevel. */
 export function isExplanationLevel(v: unknown): v is ExplanationLevel {

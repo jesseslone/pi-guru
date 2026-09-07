@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
 	breakerDropped,
 	effectiveJudgeMode,
+	effectiveThreshold,
 	type GateLevel,
 	isGateLevel,
 	resolveSessionJudge,
@@ -50,46 +51,67 @@ describe("resolveSessionJudge — mapping", () => {
 	});
 });
 
-describe("effectiveJudgeMode — the breaker only applies at gate level ask", () => {
-	it("a session auto level ignores a tripped breaker — the mode stays auto", () => {
+describe("effectiveJudgeMode — the breaker only applies unattended at gate level ask", () => {
+	it("a session auto level ignores a tripped breaker — the mode stays auto, attended or not", () => {
 		for (const level of ["auto-low", "auto-medium"] as GateLevel[]) {
-			expect(effectiveJudgeMode("auto", true, level)).toBe("auto");
-			expect(effectiveJudgeMode("auto", false, level)).toBe("auto");
+			for (const hasUI of [true, false]) {
+				expect(effectiveJudgeMode("auto", true, level, hasUI)).toBe("auto");
+				expect(effectiveJudgeMode("auto", false, level, hasUI)).toBe("auto");
+			}
 		}
 	});
 
-	it("configured auto at ask still drops to advise when the breaker has tripped", () => {
-		expect(effectiveJudgeMode("auto", true, "ask")).toBe("advise");
-		expect(effectiveJudgeMode("auto", false, "ask")).toBe("auto");
+	it("configured auto at ask drops to advise only when unattended and tripped", () => {
+		// Unattended: a trip drops to advise (which, with no UI, blocks and hands off).
+		expect(effectiveJudgeMode("auto", true, "ask", false)).toBe("advise");
+		expect(effectiveJudgeMode("auto", false, "ask", false)).toBe("auto");
+		// Interactive: a trip never changes the mode — the person is watching.
+		expect(effectiveJudgeMode("auto", true, "ask", true)).toBe("auto");
+		expect(effectiveJudgeMode("auto", false, "ask", true)).toBe("auto");
 	});
 
 	it("a non-auto configured mode is never changed by the breaker", () => {
 		for (const level of ["ask", "auto-low", "auto-medium", "off"] as GateLevel[]) {
-			expect(effectiveJudgeMode("advise", true, level)).toBe("advise");
-			expect(effectiveJudgeMode("off", true, level)).toBe("off");
+			for (const hasUI of [true, false]) {
+				expect(effectiveJudgeMode("advise", true, level, hasUI)).toBe("advise");
+				expect(effectiveJudgeMode("off", true, level, hasUI)).toBe("off");
+			}
 		}
 	});
 });
 
-describe("breakerDropped — only a configured auto dropped at ask counts", () => {
-	it("is true only for configured auto, tripped, at gate level ask", () => {
-		expect(breakerDropped("auto", true, "ask")).toBe(true);
+describe("breakerDropped — only a configured auto dropped unattended at ask counts", () => {
+	it("is true only for configured auto, tripped, unattended, at gate level ask", () => {
+		expect(breakerDropped("auto", true, "ask", false)).toBe(true);
+		expect(breakerDropped("auto", true, "ask", true)).toBe(false);
 	});
 
 	it("is false when the breaker has not tripped", () => {
-		expect(breakerDropped("auto", false, "ask")).toBe(false);
+		expect(breakerDropped("auto", false, "ask", false)).toBe(false);
 	});
 
 	it("is false under a session auto level, tripped or not — that level ignores the breaker", () => {
 		for (const level of ["auto-low", "auto-medium"] as GateLevel[]) {
-			expect(breakerDropped("auto", true, level)).toBe(false);
-			expect(breakerDropped("auto", false, level)).toBe(false);
+			expect(breakerDropped("auto", true, level, false)).toBe(false);
+			expect(breakerDropped("auto", false, level, false)).toBe(false);
 		}
 	});
 
 	it("is false for a non-auto configured mode", () => {
-		expect(breakerDropped("advise", true, "ask")).toBe(false);
-		expect(breakerDropped("off", true, "ask")).toBe(false);
+		expect(breakerDropped("advise", true, "ask", false)).toBe(false);
+		expect(breakerDropped("off", true, "ask", false)).toBe(false);
+	});
+});
+
+describe("effectiveThreshold — unattended runs are tightened to low", () => {
+	it("keeps the configured threshold interactively", () => {
+		expect(effectiveThreshold("medium", true)).toBe("medium");
+		expect(effectiveThreshold("low", true)).toBe("low");
+	});
+
+	it("drops to low with no UI, whatever was configured", () => {
+		expect(effectiveThreshold("medium", false)).toBe("low");
+		expect(effectiveThreshold("low", false)).toBe("low");
 	});
 });
 

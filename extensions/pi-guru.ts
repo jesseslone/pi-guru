@@ -53,6 +53,7 @@ import {
 	ALL_GATE_LEVELS,
 	breakerDropped,
 	effectiveJudgeMode,
+	effectiveThreshold,
 	type GateLevel,
 	isGateLevel,
 	type ProjectJudgeView,
@@ -204,10 +205,10 @@ export default function (pi: ExtensionAPI) {
 		updateStatus(
 			ctx,
 			gateLevel,
-			effectiveJudgeMode(resolve.mode, judge.breaker.tripped, gateLevel),
-			resolve.threshold,
+			effectiveJudgeMode(resolve.mode, judge.breaker.tripped, gateLevel, ctx.hasUI),
+			effectiveThreshold(resolve.threshold, ctx.hasUI),
 			judge.counts,
-			breakerDropped(resolve.mode, judge.breaker.tripped, gateLevel),
+			breakerDropped(resolve.mode, judge.breaker.tripped, gateLevel, ctx.hasUI),
 		);
 		ctx.ui.notify(`pi-guru: gate level set to ${gateLevel}`, "info");
 		return true;
@@ -235,10 +236,10 @@ export default function (pi: ExtensionAPI) {
 				updateStatus(
 					ctx,
 					gateLevel,
-					effectiveJudgeMode(r.mode, judge.breaker.tripped, gateLevel),
-					r.threshold,
+					effectiveJudgeMode(r.mode, judge.breaker.tripped, gateLevel, ctx.hasUI),
+					effectiveThreshold(r.threshold, ctx.hasUI),
 					judge.counts,
-					breakerDropped(r.mode, judge.breaker.tripped, gateLevel),
+					breakerDropped(r.mode, judge.breaker.tripped, gateLevel, ctx.hasUI),
 				);
 			};
 
@@ -290,13 +291,12 @@ export default function (pi: ExtensionAPI) {
 			// level through the pipeline. At `ask` this resolves to the config's own judge (byte-identical).
 			const buildPipelineDeps = (): PipelineDeps => {
 				const resolve = resolveSessionJudge(gateLevel, config, projectView);
-				const effMode = effectiveJudgeMode(resolve.mode, judge.breaker.tripped, gateLevel);
-				// The breaker only applies at gate level `ask`: a session auto level is an
-				// explicit choice, so the breaker neither drops it nor fires a "dropped to advise" notice.
-				// `dropped` is the current dropped state (for the gate header), false until the breaker
-				// actually trips under `ask`.
-				const breakerApplies = gateLevel === "ask";
-				const dropped = breakerDropped(resolve.mode, judge.breaker.tripped, gateLevel);
+				const effMode = effectiveJudgeMode(resolve.mode, judge.breaker.tripped, gateLevel, ctx.hasUI);
+				// The breaker's drop-to-advise applies only in an unattended run at gate level `ask`
+				//: interactively, or under a session auto level, a trip never changes
+				// behavior. `dropped` is the current dropped state for the gate header.
+				const breakerApplies = gateLevel === "ask" && !ctx.hasUI;
+				const dropped = breakerDropped(resolve.mode, judge.breaker.tripped, gateLevel, ctx.hasUI);
 				refreshStatus();
 				return {
 					rules,
@@ -310,7 +310,7 @@ export default function (pi: ExtensionAPI) {
 						call,
 						judge,
 						effMode,
-						resolve.threshold,
+						effectiveThreshold(resolve.threshold, ctx.hasUI),
 						judgeSessionNonce,
 						assessment,
 						factsBlock,
@@ -485,11 +485,12 @@ export default function (pi: ExtensionAPI) {
 			);
 
 			if (tokens.length === 0) {
-				const effMode = effectiveJudgeMode(config.judgeMode, judge.breaker.tripped, gateLevel);
-				const modeText = effMode === "auto" ? `auto (threshold ${config.judgeThreshold})` : effMode;
+				const effMode = effectiveJudgeMode(config.judgeMode, judge.breaker.tripped, gateLevel, ctx.hasUI);
+				const effThreshold = effectiveThreshold(config.judgeThreshold, ctx.hasUI);
+				const modeText = effMode === "auto" ? `auto (threshold ${effThreshold})` : effMode;
 				// The breaker drop is reported only when it actually applies (configured auto at gate
 				// level `ask`, the design notes); a session auto level ignores a tripped breaker.
-				const dropped = breakerDropped(config.judgeMode, judge.breaker.tripped, gateLevel);
+				const dropped = breakerDropped(config.judgeMode, judge.breaker.tripped, gateLevel, ctx.hasUI);
 				const trippedText = dropped
 					? " — dropped to advise this session (/gate level auto-medium or /judge auto)"
 					: "";
@@ -498,7 +499,7 @@ export default function (pi: ExtensionAPI) {
 					`pi-guru judge: ${modeText}${trippedText}\nthis session — auto-approved: ${autoApproved}, gated: ${gated}, denied: ${denied}, judge failures: ${failures}`,
 					"info",
 				);
-				updateStatus(ctx, gateLevel, effMode, config.judgeThreshold, judge.counts, dropped);
+				updateStatus(ctx, gateLevel, effMode, effThreshold, judge.counts, dropped);
 				return;
 			}
 

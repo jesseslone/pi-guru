@@ -10,8 +10,8 @@ import {
 } from "../src/levels.ts";
 
 describe("levels — data", () => {
-	it("defaults to intermediate", () => {
-		expect(DEFAULT_LEVEL).toBe("intermediate");
+	it("defaults to off — explanations are opt-in; the judge handles the default posture", () => {
+		expect(DEFAULT_LEVEL).toBe("off");
 	});
 
 	it("has an Explain and a narration prompt for every spoken level", () => {

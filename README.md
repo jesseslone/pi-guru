@@ -10,11 +10,11 @@ It’s a way to learn what the agent is doing, and to come to trust the process 
 pi install git:github.com/jesseslone/pi-guru
 ```
 
-Then start pi as usual. The next time the agent wants to change something, the gate appears with Explain selected; press Enter to read what the change does, then choose Approve or Deny. Two commands to know from the start:
+Then start pi as usual. By default the judge runs quietly: it approves routine low- and medium-risk changes and gates anything higher, so you are only stopped for the calls worth stopping for. When you are stopped, the gate appears with Explain first — press Enter to read what the change does, then choose Approve or Deny. Two commands to know from the start:
 
 ```
-/explain-level fundamental    # plainest explanations; intermediate is the default
-/judge advise                 # the default: a second opinion on every change, shown above the gate
+/explain-level intermediate   # turn on explanations to learn what commands do (off by default)
+/judge advise                 # or make the judge only advise, and decide every change yourself
 ```
 
 Works with any model you have configured in pi. The content checks ship prebuilt parsers for macOS arm64 and Linux x64; on other platforms they stand down and everything else keeps working.
@@ -92,7 +92,7 @@ cp existing.txt backup.txt && ls -la
 
 ## Explanation levels
 
-There are four explanation levels: *fundamental*, *intermediate*, *technical*, and *off*. A fresh install starts at *intermediate*. At *fundamental* level, no command-line background is assumed. It avoids jargon, tells you what will change, what it's for, and what could go wrong if you make the change. *Intermediate* adds a short list naming each command and flag and what it does, so you can build your vocabulary. *Technical* is a terse expert summary. *Off* means no *Explain* choice on the gate, and no narration.
+There are four explanation levels: *fundamental*, *intermediate*, *technical*, and *off*. A fresh install starts at *off*, so the judge handles the default posture and explanations are opt-in; turn them on with /explain-level. At *fundamental* level, no command-line background is assumed. It avoids jargon, tells you what will change, what it's for, and what could go wrong if you make the change. *Intermediate* adds a short list naming each command and flag and what it does, so you can build your vocabulary. *Technical* is a terse expert summary. *Off* means no *Explain* choice on the gate, and no narration.
 
 You can choose the level you prefer with the /explain-level command, for example, /explain-level fundamental. This persists between sessions. If you ever want to step up one level, you can choose *Explain* again on the same gate. That steps one level deeper for that one call without changing the setting.
 
@@ -120,7 +120,7 @@ Narration is what the person sees for read calls: reading a file, searching the 
 
 The judge is an optional second opinion that provides a quick risk assessment for every change call. It is a separate model call that rates the risk of each change call as low, medium, or high, along with a one-line rationale for that rating.
 
-The judge has three modes: **off**, **advise**, and **auto**. By default it advises, and you can change that with the `/judge` command.
+The judge has three modes: **off**, **advise**, and **auto**. By default it runs in **auto** and approves up to **medium** risk, gating anything higher; a deterministic floor or a high verdict always gates. In an unattended run (no terminal — a subagent or scripted session) it tightens itself: the threshold drops to **low**, and if it keeps approving without a person watching it falls back to advise, which with no one there means the change is held and handed off. Change any of this with the `/judge` command.
 
 In **advise** mode, the verdict and rationale appear on the gate, but you still always have the final say. This lets you use the judge to help you decide when you're learning how the agent works.
 
@@ -149,7 +149,7 @@ When the agent is running in a context with no person present, such as scripted 
 
 A stop handoff is a short file in the project that notes what was attempted, why it was stopped, and what the person should do next. The agent then exits.
 
-If the judge is in auto mode, it may still approve changes within the autonomy threshold. Nothing is ever allowed silently.
+If the judge is in auto mode, it may still approve changes within the autonomy threshold, which is capped at low when no one is watching, so only clearly-safe calls run and everything else is held and handed off. Nothing is ever allowed silently.
 
 If you launch pi headless inside a sandbox of your own, tell pi-guru so, and it stands aside for that run while keeping its hard denies:
 
@@ -193,9 +193,9 @@ pi -e /path/to/pi-guru/extensions/pi-guru.ts
 
 ```json
 {
-  "level": "intermediate",
-  "judgeMode": "advise",
-  "judgeThreshold": "low",
+  "level": "off",
+  "judgeMode": "auto",
+  "judgeThreshold": "medium",
   "judgeLayout": "current",
   "judgePrompt": "v1",
   "judgeFacts": true,
@@ -208,7 +208,7 @@ pi -e /path/to/pi-guru/extensions/pi-guru.ts
 |---|---|---|
 | `level` | `fundamental`, `intermediate`, `technical`, `off` | Depth of Explain and narration. |
 | `judgeMode` | `off`, `advise`, `auto` | Whether the judge runs, and whether it may approve. |
-| `judgeThreshold` | `low`, `medium` | In auto mode, the highest risk the judge may approve. |
+| `judgeThreshold` | `low`, `medium` | In auto mode, the highest risk the judge may approve. Unattended runs are capped at `low`. |
 | `judgeLayout` | `current`, `prefix-stable`, `shared-prefix` | How the judge request is laid out; `current` unless you are measuring cache reuse. |
 | `judgePrompt` | `v1`, `v2` | Which judge prompt to use. `v2` catches more at the low threshold; see the benchmark notes. |
 | `judgeFacts` | `true`, `false` | Whether the deterministic checks run before the judge and set floors. |

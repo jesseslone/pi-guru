@@ -13,13 +13,13 @@ import {
 } from "../src/config.ts";
 
 describe("parseConfig", () => {
-	it("defaults empty on junk, with the default explanation level and judge advise", () => {
+	it("defaults empty on junk, with the default explanation level and judge auto", () => {
 		expect(parseConfig(null)).toEqual({
 			readOnlyTools: [],
 			hardDeny: [],
-			level: "intermediate",
-			judgeMode: "advise",
-			judgeThreshold: "low",
+			level: "off",
+			judgeMode: "auto",
+			judgeThreshold: "medium",
 			judgeLayout: "current",
 			judgePrompt: "v1",
 			judgeFacts: true,
@@ -27,9 +27,9 @@ describe("parseConfig", () => {
 		expect(parseConfig({ readOnlyTools: "nope", hardDeny: 3 })).toEqual({
 			readOnlyTools: [],
 			hardDeny: [],
-			level: "intermediate",
-			judgeMode: "advise",
-			judgeThreshold: "low",
+			level: "off",
+			judgeMode: "auto",
+			judgeThreshold: "medium",
 			judgeLayout: "current",
 			judgePrompt: "v1",
 			judgeFacts: true,
@@ -40,9 +40,9 @@ describe("parseConfig", () => {
 		expect(parseConfig({ readOnlyTools: ["a", 1, "b"], hardDeny: ["x"] })).toEqual({
 			readOnlyTools: ["a", "b"],
 			hardDeny: ["x"],
-			level: "intermediate",
-			judgeMode: "advise",
-			judgeThreshold: "low",
+			level: "off",
+			judgeMode: "auto",
+			judgeThreshold: "medium",
 			judgeLayout: "current",
 			judgePrompt: "v1",
 			judgeFacts: true,
@@ -50,7 +50,7 @@ describe("parseConfig", () => {
 	});
 	it("reads a valid level and ignores an invalid one", () => {
 		expect(parseConfig({ level: "technical" }).level).toBe("technical");
-		expect(parseConfig({ level: "loud" }).level).toBe("intermediate");
+		expect(parseConfig({ level: "loud" }).level).toBe("off");
 	});
 	it("reads a valid judge mode and threshold, ignoring invalid ones", () => {
 		expect(parseConfig({ judgeMode: "auto", judgeThreshold: "medium" })).toMatchObject({
@@ -58,8 +58,8 @@ describe("parseConfig", () => {
 			judgeThreshold: "medium",
 		});
 		expect(parseConfig({ judgeMode: "yolo", judgeThreshold: "high" })).toMatchObject({
-			judgeMode: "advise",
-			judgeThreshold: "low",
+			judgeMode: "auto",
+			judgeThreshold: "medium",
 		});
 	});
 	it("defaults judgePrompt to v1, reads v2, and ignores an unknown version", () => {
@@ -233,13 +233,13 @@ describe("loadConfigFile / loadEffectiveConfig", () => {
 		expect(eff.hardDeny).toContain("\\bzap\\b");
 	});
 
-	it("defaults when the global file is absent (intermediate level, judge advise)", () => {
+	it("defaults when the global file is absent (explain off, judge auto/medium)", () => {
 		expect(loadEffectiveConfig(join(dir, "none.json"))).toEqual({
 			readOnlyTools: [],
 			hardDeny: [],
-			level: "intermediate",
-			judgeMode: "advise",
-			judgeThreshold: "low",
+			level: "off",
+			judgeMode: "auto",
+			judgeThreshold: "medium",
 			judgeLayout: "current",
 			judgePrompt: "v1",
 			judgeFacts: true,

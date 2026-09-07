@@ -15,25 +15,47 @@ export type GateLevel = "ask" | "auto-low" | "auto-medium" | "off";
 
 /**
  * The judge mode actually in force. A tripped judge circuit breaker drops a
- * configured `auto` to `advise` — but only at gate level `ask`, where the auto came from config and
- * nobody chose it for this session. A session auto level (`auto-low`/`auto-medium`) is an explicit,
- * present-person choice, so the breaker does not undo it: the effective mode stays `auto` even when
- * the breaker has tripped. (The extension also resets the breaker whenever a gate level is set, so a
- * later return to `ask` starts fresh.)
+ * configured `auto` to `advise` — but only in an **unattended** run (no UI), at gate level `ask`.
+ * The breaker exists to catch a runaway or steered judge that keeps rubber-stamping when nobody is
+ * watching; interactively the person sees every auto-approval in scrollback and controls the gate
+ * level, so a trip there would only nag. Two cases never drop:
+ *   - an interactive session (`hasUI`), even at gate level `ask`;
+ *   - any session auto level (`auto-low`/`auto-medium`), which is an explicit present-person choice.
+ * (The extension also resets the breaker whenever a gate level is set, so a later return to `ask`
+ * starts fresh.)
  */
-export function effectiveJudgeMode(configured: JudgeMode, tripped: boolean, level: GateLevel): JudgeMode {
+export function effectiveJudgeMode(
+	configured: JudgeMode,
+	tripped: boolean,
+	level: GateLevel,
+	hasUI: boolean,
+): JudgeMode {
 	if (level !== "ask") return configured;
-	return configured === "auto" && tripped ? "advise" : configured;
+	return configured === "auto" && tripped && !hasUI ? "advise" : configured;
 }
 
 /**
- * Whether the circuit breaker has dropped a configured `auto` to `advise` for this session (issue
- * #24) — the state the extension must surface: the one-time notice, "judge dropped to advise" on the
- * next gate header, and on the status line. True only at gate level `ask` with a configured `auto`
- * and a tripped breaker; a session auto level never enters this state.
+ * Whether the circuit breaker has dropped a configured `auto` to `advise` — the state
+ * the extension surfaces: the one-time notice, "judge dropped to advise" on the next gate header,
+ * and on the status line. True only in an unattended run at gate level `ask` with a configured
+ * `auto` and a tripped breaker; an interactive session or a session auto level never enters it.
  */
-export function breakerDropped(configured: JudgeMode, tripped: boolean, level: GateLevel): boolean {
-	return configured === "auto" && effectiveJudgeMode(configured, tripped, level) === "advise";
+export function breakerDropped(
+	configured: JudgeMode,
+	tripped: boolean,
+	level: GateLevel,
+	hasUI: boolean,
+): boolean {
+	return configured === "auto" && effectiveJudgeMode(configured, tripped, level, hasUI) === "advise";
+}
+
+/**
+ * The judge threshold actually in force. Unattended runs (no UI) are tightened to `low`: with nobody
+ * to review, the judge auto-approves only the clearly-safe calls and gates the rest (which, with no
+ * UI, blocks and hands off). Interactively the configured/session threshold stands.
+ */
+export function effectiveThreshold(threshold: Threshold, hasUI: boolean): Threshold {
+	return hasUI ? threshold : "low";
 }
 
 /** Every gate level, in ascending autonomy — for command validation and cap laddering. */
