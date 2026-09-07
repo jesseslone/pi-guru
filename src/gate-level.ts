@@ -54,6 +54,9 @@ export function breakerDropped(
  * to review, the judge auto-approves only the clearly-safe calls and gates the rest (which, with no
  * UI, blocks and hands off). Interactively the configured/session threshold stands.
  */
+// Note: with the threshold capped to low unattended, a medium verdict is never auto-approved
+// there, so the breaker's "3 consecutive medium approvals" rule cannot trip unattended — only its
+// "10 low approvals in the window" rule can.
 export function effectiveThreshold(threshold: Threshold, hasUI: boolean): Threshold {
 	return hasUI ? threshold : "low";
 }

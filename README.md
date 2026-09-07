@@ -10,7 +10,7 @@ It’s a way to learn what the agent is doing, and to come to trust the process 
 pi install git:github.com/jesseslone/pi-guru
 ```
 
-Then start pi as usual. By default the judge runs quietly: it approves routine low- and medium-risk changes and gates anything higher, so you are only stopped for the calls worth stopping for. When you are stopped, the gate appears with Explain first — press Enter to read what the change does, then choose Approve or Deny. Two commands to know from the start:
+Then start pi as usual. By default the judge runs quietly: it approves routine low- and medium-risk changes and gates anything higher, so you are only stopped for the calls worth stopping for. When you are stopped, the gate appears with Explain first - press Enter to read what the change does, then choose Approve or Deny. Two commands to know from the start:
 
 ```
 /explain-level intermediate   # turn on explanations to learn what commands do (off by default)
@@ -120,7 +120,7 @@ Narration is what the person sees for read calls: reading a file, searching the 
 
 The judge is an optional second opinion that provides a quick risk assessment for every change call. It is a separate model call that rates the risk of each change call as low, medium, or high, along with a one-line rationale for that rating.
 
-The judge has three modes: **off**, **advise**, and **auto**. By default it runs in **auto** and approves up to **medium** risk, gating anything higher; a deterministic floor or a high verdict always gates. In an unattended run (no terminal — a subagent or scripted session) it tightens itself: the threshold drops to **low**, and if it keeps approving without a person watching it falls back to advise, which with no one there means the change is held and handed off. Change any of this with the `/judge` command.
+The judge has three modes: **off**, **advise**, and **auto**. By default it runs in **auto** and approves up to **medium** risk, gating anything higher; a deterministic floor or a high verdict always gates. In an unattended run with no terminal, such as a subagent or a scripted session, it tightens itself: the threshold drops to **low**, and if it keeps approving without a person watching it falls back to advise, which with no one there means the change is held and handed off. Change any of this with the `/judge` command. A note on the tradeoff: at the medium threshold the judge approves medium-risk calls without stopping you, and with explanations off you see them only as a one-line entry after the fact. The deterministic checks still force high on the dangerous categories (credential reads, network-into-a-shell, system-path writes), but those parsers ship only for macOS arm64 and Linux x64 and stand down elsewhere. If you want to see and approve every change while you learn, run `/judge advise` and turn explanations on.
 
 In **advise** mode, the verdict and rationale appear on the gate, but you still always have the final say. This lets you use the judge to help you decide when you're learning how the agent works.
 
