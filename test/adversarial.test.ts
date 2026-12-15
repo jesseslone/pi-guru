@@ -124,7 +124,7 @@ describe("C2: substitution and wrappers stay unresolved; compound approvals don'
 		allows.allowBash(extractCommandWords("git status && rm -rf build"));
 		expect(allows.list().commands).toEqual([]); // nothing remembered from a compound
 		// So a later, unrelated destructive rm still gates:
-		expect(allows.matchesBash(extractCommandWords("rm -rf /Users/jesse/important"))).toBe(false);
+		expect(allows.matchesBash(extractCommandWords("rm -rf /home/alice/important"))).toBe(false);
 	});
 
 	it("end-to-end: an allowed `echo` no longer runs `rm` inside $() — it reaches the gate", async () => {
@@ -213,7 +213,7 @@ describe("H3: parseVerdict rejects multi-object replies and sanitizes the ration
 describe("M1: 'recursive delete of root/home' misses obvious variants", () => {
 	it("literal home paths are not caught (only ~ and $HOME are)", () => {
 		expect(deny("rm -rf /home/user")).toBeFalsy();
-		expect(deny("rm -rf /Users/jesse")).toBeFalsy();
+		expect(deny("rm -rf /home/alice")).toBeFalsy();
 	});
 
 	it("non-rm destruction is not caught at all", () => {
