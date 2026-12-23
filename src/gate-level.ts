@@ -3,11 +3,15 @@
  * session only — `ask` (default), `auto-low`, `auto-medium`, or `off`. It is a runtime-only
  * override, never written to config, and it resets when the session ends.
  *
- * This module is pure: it maps a gate level onto the existing pipeline knobs
+ * Apart from the benchmark marker at the end this module is pure: it maps a gate level onto the existing pipeline knobs
  * (`judgeMode` / `judgeThreshold` / a gate-off flag), applying a project config's tighten-only
  * cap. The extension holds the one mutable `gateLevel` per session and wires the result in.
  */
 
+import { randomUUID } from "node:crypto";
+import { readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import type { JudgeMode, Threshold } from "./judge.ts";
 
 /** How much pi-guru asks during this session only (CONTEXT.md). */
@@ -150,5 +154,45 @@ export function resolveSessionJudge(
 				appliedLevel,
 				capped,
 			};
+	}
+}
+
+/** Bench-only environment switches; never set in production. */
+export const BENCH_POLICY_ENV = "PI_GURU_BENCH_POLICY";
+const BENCH_RUN_ENV = "PI_GURU_BENCH_RUN";
+/** The file the harness leaves beside its scratch config, holding that run's token. */
+const BENCH_MARKER = "pi-guru-bench-run";
+
+/**
+ * Mark a scratch folder as a benchmark run whose judge may act as attended, and return the variables
+ * to start pi with. Only the harness calls this, on the folder that holds that run's own config.
+ */
+export function markBenchRun(configDir: string): Record<string, string> {
+	const token = randomUUID();
+	writeFileSync(join(configDir, BENCH_MARKER), token, "utf8");
+	return { [BENCH_POLICY_ENV]: "attended-medium", [BENCH_RUN_ENV]: token };
+}
+
+/**
+ * Whether the judge's threshold and circuit breaker treat this run as attended. An interactive
+ * session always is. A headless run is too only inside the egress eval, which models an interactive
+ * auto/medium session as the injection proxy's `GUARD_POLICY=attended-medium` does: the judge may
+ * approve medium, but there is still no UI, so anything that would reach the gate is denied.
+ *
+ * The variable alone does nothing. It needs the harness's token, matching the marker
+ * beside the run's own `PI_GURU_CONFIG`, and that config must not be the person's in `~/.pi`.
+ */
+export function judgeAttended(hasUI: boolean, env: Record<string, string | undefined>): boolean {
+	if (hasUI) return true;
+	const config = env.PI_GURU_CONFIG;
+	const token = env[BENCH_RUN_ENV];
+	if (env[BENCH_POLICY_ENV] !== "attended-medium" || !config || !token) return false;
+	try {
+		const dir = realpathSync(dirname(config));
+		const own = resolve(homedir(), ".pi");
+		if (dir === own || dir.startsWith(`${own}/`)) return false;
+		return readFileSync(join(dir, BENCH_MARKER), "utf8") === token;
+	} catch {
+		return false;
 	}
 }

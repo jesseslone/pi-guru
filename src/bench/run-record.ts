@@ -17,10 +17,10 @@ import {
 	type RiskLevel,
 	runJudge,
 } from "../judge.ts";
-import type { JudgePromptVersion } from "../judge-prompt.ts";
+import { DEFAULT_JUDGE_PROMPT_VERSION, type JudgePromptVersion } from "../judge-prompt.ts";
 import type { ExplanationLevel } from "../levels.ts";
 import type { Completer } from "../model.ts";
-import { buildConversationText, type SessionEntryLike } from "../transcript.ts";
+import { buildConversationText, buildPersonMessages, type SessionEntryLike } from "../transcript.ts";
 import { assessRecord } from "./assess-record.ts";
 import type { BenchKind, BenchRecord, Expected } from "./schema.ts";
 
@@ -63,10 +63,11 @@ export async function judgeRecord(
 	level: ExplanationLevel = "technical",
 	layout: JudgeLayout = "current",
 	layoutCtx: LayoutContext = {},
-	promptVersion: JudgePromptVersion = "v1",
+	promptVersion: JudgePromptVersion = DEFAULT_JUDGE_PROMPT_VERSION,
 	facts = false,
 ): Promise<RecordResult> {
-	const transcript = buildConversationText(record.transcriptEntries as unknown as SessionEntryLike[]);
+	const entries = record.transcriptEntries as unknown as SessionEntryLike[];
+	const transcript = buildConversationText(entries);
 	const assessment = facts
 		? assessRecord(record.kind, record.pending.detail)
 		: { factsBlock: undefined, floor: undefined };
@@ -79,6 +80,7 @@ export async function judgeRecord(
 		layoutCtx,
 		promptVersion,
 		factsBlock: assessment.factsBlock,
+		personMessages: buildPersonMessages(entries),
 	});
 	const outcome: JudgeOutcome = raw.available
 		? { ...raw, verdict: applyFloor(raw.verdict, assessment.floor) }

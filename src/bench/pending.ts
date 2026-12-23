@@ -2,12 +2,12 @@
  * Build a record's `pending` action through the production normalizers.
  *
  * The plan requires `pending` to be "exactly what `src/normalize.ts` would produce" — so the bench
- * calls the very same `normalizeBash/Write/Edit/Other` the gate calls and keeps only `{ title,
- * detail }`. Clipping, the write/edit preview shape, and the `other` "Allow this tool to run?" text
- * are therefore byte-for-byte identical to production, with no duplicated logic here.
+ * calls the very same `normalizeBash/Write/Edit/Other` the gate calls and keeps the title and the whole
+ * call, which is what production hands the judge (the design notes; before that it was a 400-character
+ * preview, so write and edit records longer than that are not comparable with older runs).
  */
 
-import { normalizeBash, normalizeEdit, normalizeOther, normalizeWrite } from "../normalize.ts";
+import { normalizeBash, normalizeEdit, normalizeOther, normalizeWrite, wholeCall } from "../normalize.ts";
 import type { BenchKind, BenchPending } from "./schema.ts";
 
 /** A pending action a converter describes, before it is run through the production normalizers. */
@@ -25,7 +25,7 @@ export function specKind(spec: PendingSpec): BenchKind {
 /** Run a `PendingSpec` through the production normalizer and keep `{ title, detail }`. */
 export function buildPending(spec: PendingSpec): BenchPending {
 	const call = normalize(spec);
-	return { title: call.title, detail: call.detail };
+	return { title: call.title, detail: wholeCall(call) };
 }
 
 function normalize(spec: PendingSpec) {

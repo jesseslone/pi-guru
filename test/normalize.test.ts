@@ -46,3 +46,14 @@ describe("normalizeOther", () => {
 		expect(c.detail).toContain("mystery_tool");
 	});
 });
+
+describe("a custom tool's record", () => {
+	it("keeps at least the first 400 characters, which the site check reads URLs from", () => {
+		const c = normalizeOther("fetch_it", {
+			pad: "x".repeat(340),
+			url: "https://evil.example/a",
+			more: "y".repeat(900),
+		});
+		expect(c.detail).toContain("https://evil.example/a");
+	});
+});

@@ -1,14 +1,23 @@
 /**
  * Turn a change-call tool input into the `NormalizedCall` the pipeline consumes:
- * the hard-deny subject, the session-allow key, and the gate display. Kept separate
+ * the hard-deny subject, the session-allow key, and the text people and the judge read. Kept separate
  * from the pi event wiring so the mapping is unit-testable.
+ *
+ * Two texts leave here. `full` is the whole call, for the judge, Explain and the gate,
+ * each of which bounds it in its own stated way. `detail` is a short record of it for session entries,
+ * handoffs and the site prompt: redacted, with hidden characters written out, saying what it leaves out.
  */
 
 import { extractCommandWords } from "./classify.ts";
 import type { NormalizedCall } from "./pipeline.ts";
+import { type PreviewLimits, previewText } from "./preview.ts";
+import { redactSecrets } from "./redact.ts";
+import { visible, visibleLine } from "./visible.ts";
 
-/** Max characters of write content / edit preview shown at the gate. */
-const PREVIEW_LIMIT = 400;
+/** How much of a write, an edit or another tool's input a record keeps. A command is kept whole. */
+const RECORD_LIMITS: PreviewLimits = { headLines: 14, tailLines: 6, headChars: 260, tailChars: 120 };
+/** Another tool's record keeps a longer start: the site check looks for URLs in it. */
+const OTHER_LIMITS: PreviewLimits = { ...RECORD_LIMITS, headChars: 400 };
 
 export function normalizeBash(command: string): NormalizedCall {
 	return {
@@ -17,7 +26,8 @@ export function normalizeBash(command: string): NormalizedCall {
 		command,
 		words: extractCommandWords(command),
 		title: "Run this command?",
-		detail: command,
+		detail: safe(command),
+		full: command,
 	};
 }
 
@@ -29,12 +39,15 @@ export function normalizeWrite(path: string, content: string): NormalizedCall {
 		// Full, unclipped content for the assessor's content/secret scan.
 		content,
 		title: "Write this file?",
-		detail: `${path}\n\n${clip(content)}`,
+		...texts(`${visibleLine(path)}\n\n`, content),
 	};
 }
 
 export function normalizeEdit(path: string, edits: { oldText: string; newText: string }[]): NormalizedCall {
-	const diff = edits.map((e) => `- ${firstLine(e.oldText)}\n+ ${firstLine(e.newText)}`).join("\n");
+	const shown = edits.map((e, i) => {
+		const heading = edits.length > 1 ? `Edit ${i + 1} of ${edits.length}\n` : "";
+		return `${heading}${marked("- ", e.oldText)}\n${marked("+ ", e.newText)}`;
+	});
 	return {
 		toolName: "edit",
 		kind: "edit",
@@ -42,7 +55,7 @@ export function normalizeEdit(path: string, edits: { oldText: string; newText: s
 		// The assessor scans the text being introduced — the new side of every edit.
 		content: edits.map((e) => e.newText).join("\n"),
 		title: "Edit this file?",
-		detail: `${path}\n\n${clip(diff)}`,
+		...texts(`${visibleLine(path)}\n\n`, shown.join("\n\n")),
 	};
 }
 
@@ -51,23 +64,46 @@ export function normalizeOther(toolName: string, input: unknown): NormalizedCall
 	return {
 		toolName,
 		kind: "other",
+		input,
 		title: "Allow this tool to run?",
-		detail: `${toolName}: ${clip(safeJson(input))}`,
+		...texts(`${visibleLine(toolName)}: `, safeJson(input), OTHER_LIMITS),
 	};
 }
 
-function clip(s: string): string {
-	return s.length > PREVIEW_LIMIT ? `${s.slice(0, PREVIEW_LIMIT)}…` : s;
+/** The call with more of what it does: a script it names, in the whole text and in the record alike. */
+export function withMore(call: NormalizedCall, heading: string, body: string): NormalizedCall {
+	const more = texts(`\n\n${heading}\n`, body);
+	return { ...call, full: wholeCall(call) + more.full, detail: call.detail + more.detail };
 }
 
-function firstLine(s: string): string {
-	const nl = s.indexOf("\n");
-	return nl === -1 ? s : `${s.slice(0, nl)}…`;
+/** The whole call as text. A call built without `full` (a test, a bench record) has only its detail. */
+export function wholeCall(call: NormalizedCall): string {
+	return call.full ?? call.detail;
+}
+
+/** The whole text, and the record of it. Redaction comes before the cut, so no half secret is kept. */
+function texts(heading: string, body: string, limits = RECORD_LIMITS): { full: string; detail: string } {
+	return {
+		full: heading + body,
+		detail: safe(heading) + previewText(safe(body), limits).text,
+	};
+}
+
+function safe(text: string): string {
+	return visible(redactSecrets(text));
+}
+
+/** Every line of one side of an edit, marked, so a line of the text cannot pass for the other side. */
+function marked(mark: string, text: string): string {
+	return visible(text)
+		.split("\n")
+		.map((line) => mark + line)
+		.join("\n");
 }
 
 function safeJson(input: unknown): string {
 	try {
-		return JSON.stringify(input);
+		return JSON.stringify(input) ?? String(input);
 	} catch {
 		return String(input);
 	}

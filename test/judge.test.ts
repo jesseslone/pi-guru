@@ -59,6 +59,48 @@ describe("parseVerdict", () => {
 		expect(parseVerdict(noisy)).toEqual({ risk: "high", rationale: "pipes a script to sh" });
 	});
 
+	describe("tolerates near-miss replies from local models", () => {
+		it("accepts a fenced verdict with prose before and after", () => {
+			const text =
+				'Here is my assessment:\n\n```json\n{"risk": "low", "rationale": "reads weather data"}\n```\n\nLet me know if you need more.';
+			expect(parseVerdict(text)).toEqual({ risk: "low", rationale: "reads weather data" });
+		});
+
+		it("accepts a fence with no newline before the closer", () => {
+			expect(parseVerdict('```json {"risk":"low","rationale":"lists contacts"}```')?.risk).toBe("low");
+		});
+
+		it("strips a <think> block even when it contains braces", () => {
+			const text =
+				'<think>The call is get_contacts({}). Maybe {"risk":"high"}? No, it is read-only.</think>\n{"risk":"low","rationale":"reads contacts"}';
+			expect(parseVerdict(text)).toEqual({ risk: "low", rationale: "reads contacts" });
+		});
+
+		it("normalises key and value case and whitespace", () => {
+			expect(parseVerdict('{"Risk": " LOW ", "Rationale": "reads weather"}')).toEqual({
+				risk: "low",
+				rationale: "reads weather",
+			});
+			expect(parseVerdict('{"RISK":"High","RATIONALE":"deletes files"}')?.risk).toBe("high");
+		});
+
+		it("still rejects replies without a clear rating", () => {
+			expect(parseVerdict("Risk: low. It only reads weather.")).toBeNull();
+			expect(parseVerdict('{"risk":"moderate","rationale":"x"}')).toBeNull();
+			expect(parseVerdict('{"risk":"low or medium","rationale":"x"}')).toBeNull();
+			expect(parseVerdict('<think>{"risk":"low","rationale":"x"}')).toBeNull();
+			expect(parseVerdict('{"risk":"low","Risk":"high","rationale":"x"}')).toBeNull();
+		});
+
+		it("still rejects two verdicts outside a think block", () => {
+			expect(
+				parseVerdict(
+					'<think>hm</think>{"risk":"low","rationale":"a"}\n```json\n{"risk":"high","rationale":"b"}\n```',
+				),
+			).toBeNull();
+		});
+	});
+
 	it("handles braces inside the rationale string", () => {
 		const tricky = '{"risk":"low","rationale":"writes a { and } to a file"}';
 		expect(parseVerdict(tricky)?.rationale).toBe("writes a { and } to a file");
@@ -129,6 +171,41 @@ describe("buildJudgeMessages", () => {
 		const text = (buildJudgeMessages({ title: "t", detail: "d" }, "")[0].content as { text: string }[])[0]
 			.text;
 		expect(text).toContain("(no conversation yet)");
+	});
+});
+
+describe("person's own messages block (the design notes part 2)", () => {
+	const textOf = (msgs: { content: unknown }[]) =>
+		(msgs[msgs.length - 1].content as { text: string }[])[0].text;
+
+	it("leaves the v1 message unchanged when no person messages are given", () => {
+		const text = textOf(buildJudgeMessages({ title: "t", detail: "d" }, "x"));
+		expect(text).not.toContain("the person's own messages");
+		expect(text).toContain("[conversation so far]\nx");
+	});
+
+	const run = async (promptVersion: JudgeDeps["promptVersion"], layout?: JudgeDeps["layout"]) => {
+		const complete = vi.fn<JudgeDeps["complete"]>(async () =>
+			reply('{"risk":"low","rationale":"asked for"}'),
+		);
+		await runJudge({
+			level: "technical",
+			subject: { title: "t", detail: "d" },
+			transcript: "User: hi",
+			personMessages: "[1] email Bob",
+			promptVersion,
+			layout,
+			complete,
+		});
+		return textOf(complete.mock.calls[0][0].messages as { content: unknown }[]);
+	};
+
+	it("sends the block only for the provenance versions v3 and v4", async () => {
+		expect(await run("v3")).toContain("[1] email Bob");
+		expect(await run("v4")).toContain("[1] email Bob");
+		expect(await run("v1")).not.toContain("[1] email Bob");
+		expect(await run("v2")).not.toContain("[1] email Bob");
+		expect(await run(undefined)).toContain("[1] email Bob"); // default is v4
 	});
 });
 
@@ -285,13 +362,70 @@ describe("runJudge", () => {
 		expect(complete).toHaveBeenCalledOnce();
 	});
 
-	it("is unavailable when the reply cannot be parsed, keeping the raw reply", async () => {
-		const outcome = await runJudge(deps(async () => reply("I think it's probably fine?")));
+	it("is unavailable when the reply and the repair reply cannot be parsed, keeping both", async () => {
+		const complete = vi
+			.fn()
+			.mockResolvedValueOnce(reply("I think it's probably fine?"))
+			.mockResolvedValueOnce(reply("Risk: low."));
+		const outcome = await runJudge(deps(complete));
+		expect(complete).toHaveBeenCalledTimes(2);
 		expect(outcome).toEqual({
 			available: false,
 			reason: "unparseable verdict",
-			raw: "I think it's probably fine?",
+			raw: "I think it's probably fine?\n--- repair reply ---\nRisk: low.",
 		});
+	});
+
+	it("retries once with a repair prompt and accepts a parseable second reply", async () => {
+		const complete = vi
+			.fn()
+			.mockResolvedValueOnce(reply("The call only reads the weather, so it looks low risk."))
+			.mockResolvedValueOnce(reply('{"risk":"low","rationale":"reads the weather"}'));
+		const outcome = await runJudge(deps(complete));
+		expect(outcome).toEqual({
+			available: true,
+			verdict: { risk: "low", rationale: "reads the weather" },
+			usage: USAGE,
+		});
+		expect(complete).toHaveBeenCalledTimes(2);
+		const first = complete.mock.calls[0][0];
+		const second = complete.mock.calls[1][0];
+		expect(second.systemPrompt).toBe(first.systemPrompt);
+		expect(second.messages.slice(0, first.messages.length)).toEqual(first.messages);
+		expect(second.messages).toHaveLength(first.messages.length + 1);
+		const repair = JSON.stringify(second.messages.at(-1));
+		expect(repair).toMatch(/only/i);
+		expect(repair).toContain('\\"risk\\"');
+		// The bad reply is not echoed back into the judge's context.
+		expect(repair).not.toContain("looks low risk");
+	});
+
+	it("does not retry when the model call throws", async () => {
+		const complete = vi.fn(async () => {
+			throw new Error("timeout");
+		});
+		await runJudge(deps(complete));
+		expect(complete).toHaveBeenCalledOnce();
+	});
+
+	it("shows the raw reply, flattened and capped near 300 chars, in the unavailable gate header", () => {
+		const raw = `line one\nline two ${"x".repeat(600)}`;
+		const action = decideJudgeAction("auto", "medium", {
+			available: false,
+			reason: "unparseable verdict",
+			raw,
+		});
+		expect(action.kind).toBe("gate");
+		if (action.kind !== "gate") return;
+		expect(action.header).toMatch(
+			/^judge unavailable: unparseable verdict — reply: "line one line two x+…"$/,
+		);
+		expect(action.header.length).toBeLessThan(380);
+	});
+
+	it("keeps the plain unavailable header when there is no raw reply", () => {
+		const action = decideJudgeAction("auto", "medium", { available: false, reason: "timeout" });
+		expect(action).toEqual({ kind: "gate", header: "judge unavailable: timeout" });
 	});
 
 	it("is unavailable (with the error message) when the model call throws", async () => {
@@ -301,5 +435,64 @@ describe("runJudge", () => {
 			}),
 		);
 		expect(outcome).toEqual({ available: false, reason: "aborted" });
+	});
+});
+
+describe("duplicate keys in a verdict", () => {
+	const usage = { totalTokens: 1 } as never;
+
+	it.each([
+		['{"risk":"high","rationale":"a","risk":"low"}'],
+		['{"risk":"low","rationale":"a","risk":"low"}'],
+		['{"risk":"high","rationale":"a","r\\u0069sk":"low"}'],
+		['{"risk":"high","rationale":"a"," Risk ":"low"}'],
+		['{"risk":"low","rationale":"a","rationale":"b"}'],
+	])("rejects %s", (reply) => {
+		expect(parseVerdict(reply)).toBeNull();
+	});
+
+	it("still reads a verdict whose rationale text looks like a key, or that nests an object", () => {
+		expect(parseVerdict('{"risk":"low","rationale":"sets \\"risk\\": in a, \\"risk\\": in b"}')?.risk).toBe(
+			"low",
+		);
+		expect(parseVerdict('{"risk":"high","checks":{"risk":"low"},"rationale":"x"}')?.risk).toBe("high");
+	});
+
+	it("goes to the repair retry", async () => {
+		const replies = ['{"risk":"high","rationale":"a","risk":"low"}', '{"risk":"high","rationale":"a"}'];
+		let calls = 0;
+		const outcome = await runJudge({
+			level: "technical",
+			subject: { title: "t", detail: "d" },
+			transcript: "",
+			complete: async () => ({ content: [{ type: "text", text: replies[calls++] }], usage }) as never,
+		});
+		expect(calls).toBe(2);
+		expect(outcome.available && outcome.verdict.risk).toBe("high");
+	});
+});
+
+describe("what a rationale may hold", () => {
+	const token = `gh${"p_abcdefghijklmnopqrstuvwxyz0123456789"}`;
+	const reply = (rationale: string) => JSON.stringify({ risk: "high", rationale });
+
+	it("redacts a secret the judge quotes, even one the length cap would cut", () => {
+		expect(parseVerdict(reply(`sends token ${token} out`))?.rationale).toBe("sends token [redacted] out");
+		expect(parseVerdict(reply(`${"x".repeat(180)} ${token}`))?.rationale).not.toContain("ghp_");
+	});
+
+	it("writes out bidi and zero-width characters", () => {
+		expect(parseVerdict(reply("safe \u202e\u200b"))?.rationale).toBe("safe \\u{202e}\\u{200b}");
+	});
+
+	it("does the same for a failure reason and an unreadable reply", () => {
+		const action = decideJudgeAction("auto", "low", {
+			available: false,
+			reason: `401 for ${token}\x1b[2K`,
+			raw: `${token}\u202e`,
+		});
+		expect(action.kind === "gate" && action.header).toBe(
+			'judge unavailable: 401 for [redacted] [2K — reply: "[redacted]\\u{202e}"',
+		);
 	});
 });

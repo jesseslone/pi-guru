@@ -10,7 +10,7 @@
  */
 
 import type { Command, Node, Word, WordPart } from "unbash";
-import { parse } from "unbash";
+import { parseShell } from "./shell/parse.ts";
 
 /** Built-in read calls. `bash`, `write`, `edit` and any unknown tool are change calls. */
 const BUILT_IN_READ_TOOLS = new Set(["read", "grep", "find", "ls"]);
@@ -132,7 +132,7 @@ const PREFIX_WRAPPERS: Record<string, Set<string>> = {
  * means the command runs nothing external (e.g. a bare assignment).
  */
 export function extractCommandWords(rawCommand: string): CommandWords {
-	const script = parse(rawCommand);
+	const script = parseShell(rawCommand);
 	if (script.errors && script.errors.length > 0) {
 		return { resolved: false, words: [] };
 	}
@@ -205,7 +205,7 @@ function partsHaveSubstitution(parts: WordPart[] | undefined, acc: string[]): bo
 		if (part.type === "CommandExpansion" || part.type === "ProcessSubstitution") {
 			found = true;
 			if (part.inner) {
-				const parsed = parse(part.inner);
+				const parsed = parseShell(part.inner);
 				if (!(parsed.errors && parsed.errors.length > 0)) collectFromNodes(parsed.commands, part.inner, acc);
 			}
 		} else if ("parts" in part && Array.isArray(part.parts)) {
@@ -264,7 +264,7 @@ function collectFromCommand(cmd: Command, src: string, acc: string[]): boolean {
 			acc.push(name);
 			return true;
 		}
-		return collectFromNodes(parse(inner).commands, inner, acc);
+		return collectFromNodes(parseShell(inner).commands, inner, acc);
 	}
 
 	if (name === "eval") {
@@ -273,21 +273,27 @@ function collectFromCommand(cmd: Command, src: string, acc: string[]): boolean {
 			.join(" ")
 			.trim();
 		if (joined === "") return true;
-		const parsed = parse(joined);
+		const parsed = parseShell(joined);
 		if (parsed.errors && parsed.errors.length > 0) return false;
 		return collectFromNodes(parsed.commands, joined, acc);
 	}
 
 	if (name in PREFIX_WRAPPERS) {
-		const argOpts = PREFIX_WRAPPERS[name];
-		const start = firstRealSuffixWord(cmd.suffix, argOpts);
+		// `sudo env nohup x`: past every wrapper in one go, so the rest is parsed once and not once for each.
+		let at = -1;
+		let start: Word | undefined;
+		for (let inner: string | undefined = name; inner !== undefined && inner in PREFIX_WRAPPERS; ) {
+			at = firstRealSuffixWord(cmd.suffix, PREFIX_WRAPPERS[inner], at + 1);
+			start = cmd.suffix[at];
+			inner = start?.value;
+		}
 		if (start === undefined) {
 			// Wrapper with no inner command (e.g. bare `env`); nothing runs.
 			return true;
 		}
 		const innerSrc = src.slice(start.pos, cmd.end).trim();
 		if (innerSrc === "") return false;
-		const parsed = parse(innerSrc);
+		const parsed = parseShell(innerSrc);
 		if (parsed.errors && parsed.errors.length > 0) return false;
 		return collectFromNodes(parsed.commands, innerSrc, acc);
 	}
@@ -304,7 +310,7 @@ function collectFromCommand(cmd: Command, src: string, acc: string[]): boolean {
  * change. An unparseable command yields no targets (it already gates as unresolved).
  */
 export function extractRedirectTargets(rawCommand: string): string[] {
-	const script = parse(rawCommand);
+	const script = parseShell(rawCommand);
 	if (script.errors && script.errors.length > 0) return [];
 	const targets: string[] = [];
 	collectRedirectTargets(script as unknown, targets);
@@ -367,7 +373,7 @@ const ARG_TARGET_WRAPPERS = new Set(["sudo", "doas"]);
  * hard-deny is a tripwire, not a net. An unparseable command yields no targets (it already gates).
  */
 export function extractArgTargets(rawCommand: string): string[] {
-	const script = parse(rawCommand);
+	const script = parseShell(rawCommand);
 	if (script.errors && script.errors.length > 0) return [];
 	const commands: Command[] = [];
 	collectCommands(script as unknown, commands);
@@ -395,15 +401,13 @@ function targetsOfCommand(cmd: Command, acc: string[]): void {
 	let args = cmd.suffix.map((w) => w.value);
 
 	// Strip a leading sudo/doas so `sudo tee ~/.bashrc` resolves to `tee ~/.bashrc` (D3).
+	let from = 0;
 	while (name !== undefined && ARG_TARGET_WRAPPERS.has(name)) {
-		let i = 0;
-		while (i < args.length && args[i].startsWith("-")) {
-			const consumesArg = PREFIX_WRAPPERS.sudo.has(args[i]);
-			i += consumesArg ? 2 : 1;
-		}
-		name = args[i];
-		args = args.slice(i + 1);
+		while (from < args.length && args[from].startsWith("-"))
+			from += PREFIX_WRAPPERS.sudo.has(args[from]) ? 2 : 1;
+		name = args[from++];
 	}
+	args = args.slice(from);
 	if (name === undefined) return;
 
 	if (name === "dd") {
@@ -468,15 +472,15 @@ function operandAfterFlag(suffix: Word[], flag: string): string | undefined {
  * Find the first suffix word that begins the real command: skip leading options and
  * (for env) `VAR=value` assignments, consuming the argument of any option in `argOpts`.
  */
-function firstRealSuffixWord(suffix: Word[], argOpts: Set<string>): Word | undefined {
-	for (let i = 0; i < suffix.length; i++) {
+function firstRealSuffixWord(suffix: Word[], argOpts: Set<string>, from: number): number {
+	for (let i = from; i < suffix.length; i++) {
 		const w = suffix[i];
 		if (w.value.startsWith("-")) {
 			if (argOpts.has(w.value)) i++; // consume the option's argument
 			continue;
 		}
 		if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w.value)) continue; // env assignment
-		return w;
+		return i;
 	}
-	return undefined;
+	return suffix.length;
 }

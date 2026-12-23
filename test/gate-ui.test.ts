@@ -203,3 +203,95 @@ describe("presentGate", () => {
 		expect(res).toEqual({ decision: "deny", reason: "pi-guru: denied at the gate" });
 	});
 });
+
+describe("hidden characters at the gate", () => {
+	it("writes out escapes and bidi controls in the title, the header and the call", async () => {
+		const { ctx, titles } = seqCtx(["Deny"]);
+		await presentGate(ctx, {
+			title: "Run this command?",
+			detail: "echo ok\x1b[8m; rm -rf ~\x1b[0m",
+			header: "[LOW RISK] fine \u202e x",
+		});
+		expect(titles[0]).toContain("echo ok\\u{1b}[8m; rm -rf ~\\u{1b}[0m");
+		expect(titles[0]).toContain("fine \\u{202e} x");
+		expect(titles[0]).not.toContain("\x1b");
+		expect(titles[0]).not.toContain("\u202e");
+	});
+
+	it("writes them out in an explanation too", async () => {
+		const { ctx, titles } = seqCtx(["Explain", "Deny"]);
+		await presentGate(ctx, { title: "t", detail: "d" }, { explainer: okStep("safe\x1b[2K") });
+		expect(titles[1]).toContain("safe\\u{1b}[2K");
+	});
+});
+
+/** A TUI ctx that draws each component and drives it with scripted keys. */
+function tuiCtx(keys: string[][], rows = 24) {
+	const screens: string[] = [];
+	const theme = { fg: (_c: string, t: string) => t, bold: (t: string) => t };
+	const ctx = {
+		mode: "tui",
+		ui: {
+			custom: async (
+				factory: (...args: unknown[]) => { render(w: number): string[]; handleInput(d: string): void },
+			) =>
+				new Promise((resolve) => {
+					const tui = { requestRender() {}, terminal: { rows } };
+					const component = factory(tui, theme, {}, resolve);
+					screens.push(component.render(80).join("\n"));
+					for (const key of keys.shift() ?? []) {
+						component.handleInput(key);
+						screens.push(component.render(80).join("\n"));
+					}
+				}),
+			input: vi.fn(async () => undefined),
+			notify: vi.fn(),
+		},
+	} as unknown as GateContext;
+	return { ctx, screens };
+}
+
+describe("a call too long for the gate", () => {
+	const body = Array.from({ length: 240 }, (_, i) => `line ${i + 1}`).join("\n");
+	const long = { title: "Write this file?", detail: `a.sh\n\n${body}` };
+
+	it("says how much is hidden and offers the whole call; a short call offers nothing extra", async () => {
+		const { ctx, titles, labelSets } = seqCtx(["Deny"]);
+		await presentGate(ctx, long);
+		expect(titles[0]).toMatch(/… 222 of 242 lines not shown here .*…/);
+		expect(titles[0]).toContain("line 240");
+		expect(titles[0]).not.toContain("line 100\n");
+		expect(labelSets[0]).toContain("View the whole call");
+
+		const short = seqCtx(["Deny"]);
+		await presentGate(short.ctx, { title: "t", detail: "ls" });
+		expect(short.labelSets[0]).not.toContain("View the whole call");
+	});
+
+	it("shows every line, then asks again", async () => {
+		const { ctx, titles } = seqCtx(["View the whole call", "Approve"]);
+		expect(await presentGate(ctx, long)).toEqual({ decision: "approve" });
+		expect(titles[1]).toContain(body.replace(/^/gm, "│ "));
+		expect(titles[1]).not.toContain("not shown here");
+	});
+
+	it("keeps an explanation already on the gate", async () => {
+		const { ctx, titles } = seqCtx(["Explain", "View the whole call", "Deny"]);
+		await presentGate(ctx, long, { explainer: okStep("makes a file") });
+		expect(titles[2]).toContain("makes a file");
+	});
+
+	it("in the terminal, scrolls through the whole call and comes back to the gate", async () => {
+		const pageDown = "\x1b[6~";
+		const enter = "\r";
+		// First screen: View sits above Approve, where the cursor starts.
+		const { ctx, screens } = tuiCtx([["\x1b[A", enter], [...Array(20).fill(pageDown), "\x1b"], [enter]]);
+		expect(await presentGate(ctx, long)).toEqual({ decision: "approve" });
+		expect(screens[0]).toMatch(/222 of 242 lines not shown here/);
+		const all = screens.join("\n");
+		for (let i = 1; i <= 240; i++) expect(all).toMatch(new RegExp(`line ${i}\\b`));
+		expect(all).toMatch(/lines 1–\d+ of 242/);
+		for (const row of all.split("\n")) if (/\bline \d+$/.test(row.trim())) expect(row).toMatch(/^\W*│ /);
+		for (const screen of screens.slice(3, -2)) expect(screen.split("\n").length).toBeLessThanOrEqual(24);
+	});
+});

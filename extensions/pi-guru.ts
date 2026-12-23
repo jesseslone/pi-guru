@@ -26,8 +26,9 @@
  * detection is Linux-only — a macOS seatbelt sandbox is never inferred.
  */
 
+import { readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { uuidv7 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, ToolCallEvent } from "@earendil-works/pi-coding-agent";
 import {
@@ -39,14 +40,41 @@ import {
 import { Box, Markdown, Text } from "@earendil-works/pi-tui";
 import { SessionAllows } from "../src/allows.ts";
 import { type AssessResult, assess, floorDecision, renderFactsBlock } from "../src/assess/index.ts";
+import { launchedWith, readAssignment } from "../src/assignment.ts";
+import { runBlocklistCheck } from "../src/blocklist/check.ts";
+import { confirmOverride, logOverride } from "../src/blocklist/override.ts";
+import { BlocklistRuntime } from "../src/blocklist/runtime.ts";
+import {
+	batchMovesPage,
+	browserFacts,
+	browserHosts,
+	noteWritten,
+	runBrowserStage,
+	type Taint,
+	withScriptFile,
+} from "../src/browser/browser.ts";
+import { GivenAddresses } from "../src/browser/given.ts";
+import { ReadIndex } from "../src/browser/reads.ts";
+import {
+	observeMessages,
+	observeResult,
+	rebuildFromSession,
+	type SessionReads,
+	seenKey,
+} from "../src/browser/resume.ts";
+import { BrowserState, tabKey } from "../src/browser/state.ts";
+import { browserFiles, classifyBrowserCall, pathsToCheck } from "../src/browser/tools.ts";
 import { classifyTool } from "../src/classify.ts";
 import {
+	addBlocklistOverride,
+	addSiteToConfig,
 	loadEffectiveConfig,
 	loadProjectConfigFile,
 	type PiGuruConfig,
 	setJudgeInConfig,
 	setLevelInConfig,
 } from "../src/config.ts";
+import { internalErrorBlock } from "../src/denial.ts";
 import { makeExplainer } from "../src/explain.ts";
 import { randomNonce } from "../src/fence.ts";
 import {
@@ -56,6 +84,7 @@ import {
 	effectiveThreshold,
 	type GateLevel,
 	isGateLevel,
+	judgeAttended,
 	type ProjectJudgeView,
 	resolveSessionJudge,
 } from "../src/gate-level.ts";
@@ -66,6 +95,7 @@ import {
 	applyFloor,
 	CircuitBreaker,
 	decideJudgeAction,
+	type JudgeDeps,
 	type JudgeLayout,
 	type JudgeMode,
 	type JudgeOutcome,
@@ -74,21 +104,68 @@ import {
 	type Threshold,
 	verdictBadge,
 } from "../src/judge.ts";
+import { PROVENANCE_VERSIONS } from "../src/judge-prompt.ts";
 import { ALL_LEVELS, isExplanationLevel } from "../src/levels.ts";
 import { type Completer, totalTokens } from "../src/model.ts";
 import { assistantTextOf, collectReadCalls, runNarration } from "../src/narrate.ts";
-import { normalizeBash, normalizeEdit, normalizeOther, normalizeWrite } from "../src/normalize.ts";
+import { normalizeBash, normalizeEdit, normalizeOther, normalizeWrite, wholeCall } from "../src/normalize.ts";
 import { notify } from "../src/notify.ts";
+import { type CallPicture, readCall } from "../src/picture.ts";
 import {
 	type EntryData,
 	type EntryKind,
 	type JudgeStage,
+	NOT_APPROVED_REASON,
 	type NormalizedCall,
 	type PipelineDeps,
 	runPipeline,
+	type SiteStage,
 } from "../src/pipeline.ts";
+import { defaultProtect } from "../src/protect.ts";
+import {
+	type BranchEntry,
+	buildToolOutput,
+	conversationWithSources,
+	sentWith,
+	TASK_ENTRY,
+	TYPED_ENTRY,
+	taskMessages,
+	typedMessages,
+	typedRecord,
+} from "../src/provenance.ts";
+import { assistantProgress, callFingerprint, ReconsiderStore, runReconsider } from "../src/reconsider.ts";
+import { redactSecrets } from "../src/redact.ts";
+import { codeText } from "../src/run-code.ts";
+import {
+	fileHashes,
+	latestToolCalls,
+	namedFiles,
+	nextMessageText,
+	reachesNetwork,
+	runFiles,
+	sameMessageBlock,
+	scriptFacts,
+	type ToolCallBlock,
+} from "../src/run-files.ts";
 import { detectSandbox } from "../src/sandbox.ts";
-import { buildConversationText, entriesToMessages, type SessionEntryLike } from "../src/transcript.ts";
+import type { ScanProbe } from "../src/scan/resolve.ts";
+import type { ScriptScan } from "../src/scan/scan.ts";
+import { renderScanSummary } from "../src/scan/summary.ts";
+import { codemodeDestinations } from "../src/sites/codemode.ts";
+import { onlyGatedCalls } from "../src/sites/codemode-calls.ts";
+import { extractDestinations } from "../src/sites/extract.ts";
+import { type Destination, normalizeHost } from "../src/sites/normalize.ts";
+import { runSiteCheckWithRescan } from "../src/sites/rescan.ts";
+import { collectSeedEntries, defaultSeedProbe, describeSeeds, type SeedEntry } from "../src/sites/seed.ts";
+import { presentSiteGate } from "../src/sites/site-ui.ts";
+import { SiteTrust } from "../src/sites/trust.ts";
+import {
+	buildConversationText,
+	entriesToMessages,
+	extractTextParts,
+	type SessionEntryLike,
+} from "../src/transcript.ts";
+import { visible } from "../src/visible.ts";
 
 /** How long the judge may run before its call is aborted and the verdict is unavailable. */
 const JUDGE_TIMEOUT_MS = 60_000;
@@ -138,6 +215,10 @@ export default function (pi: ExtensionAPI) {
 	// Read the sandbox signal once, at load — never re-read from a tool call. A declared
 	// (or auto-detected) sandbox makes pi-guru stand aside; see the PI_GURU_SANDBOXED note above.
 	const sandbox = detectSandbox();
+	// Bench-only: PI_GURU_BENCH_POLICY=attended-medium lets the judge act as attended with no
+	// UI; read once at load. The gate and site prompts still see `ctx.hasUI` and deny.
+	const benchAttended = judgeAttended(false, process.env);
+	const attended = (ctx: ExtensionContext) => ctx.hasUI || benchAttended;
 	// The standdown entry is recorded once per session (on the first change call while sandboxed).
 	let standdownAnnounced = false;
 	const allows = new SessionAllows();
@@ -156,6 +237,65 @@ export default function (pi: ExtensionAPI) {
 	// The session gate level: how much pi-guru asks this session. Runtime-only, never
 	// persisted; a new session starts at `ask` (so production is byte-identical without a change).
 	let gateLevel: GateLevel = "ask";
+	// Calls sent back to the agent under gate level `off`, awaiting a reasoned re-issue.
+	const reconsiderStore = new ReconsiderStore();
+	// The trusted-site store, built lazily on the first change call so ctx.cwd and the
+	// provider endpoint are known and /etc/hosts + ssh config are snapshotted then. Session trust and
+	// the "stop asking about sites" flag live inside it; always-trust/deny also persist to config.
+	let siteTrust: SiteTrust | undefined;
+	// The malicious-site blocklist: cached next to the global config (so PI_GURU_CONFIG
+	// moves it too), loaded once, refreshed in the background when stale. Lookups are in memory only.
+	const blocklistDir = join(dirname(globalConfigPath), "pi-guru-blocklist");
+	const overrideLogPath = join(blocklistDir, "overrides.log");
+	const blocklist = new BlocklistRuntime({ dir: blocklistDir, fetch: (u, i) => fetch(u, i), now: Date.now });
+	// Browser state for this session: the current page, what was read from local files
+	// (for the data-in-URL rule), and the untrusted-content taint.
+	let browserState = new BrowserState();
+	let readIndex = new ReadIndex();
+	let given = new GivenAddresses();
+	const taint: Taint = { tainted: false };
+	// Calls and results already taken in, so going to another branch takes in only what is new there.
+	let observed = new Set<string>();
+	const sessionReads = (config: PiGuruConfig, toolName: string): SessionReads => ({
+		state: browserState,
+		reads: readIndex,
+		given,
+		taint,
+		searchEngines: new Set(config.browser.searchEngines),
+		note: (outcome, detail) =>
+			pi.appendEntry(`${ENTRY_PREFIX}:decision`, {
+				toolName,
+				detail,
+				outcome: `browser: ${outcome}`,
+				timestamp: Date.now(),
+			}),
+	});
+	const warnBlocklist = (ctx: ExtensionContext) => (message: string) =>
+		ctx.ui.notify(`pi-guru: ${message} — using the last cached copy`, "warning");
+	let seedEntries: SeedEntry[] = [];
+	const ensureSiteTrust = (ctx: ExtensionContext, config: PiGuruConfig): SiteTrust => {
+		if (!siteTrust) {
+			seedEntries = collectSeedEntries(
+				defaultSeedProbe({ cwd: ctx.cwd, providerEndpoint: ctx.model?.baseUrl }),
+			);
+			const seeds = seedEntries.map((e) => e.pattern);
+			siteTrust = new SiteTrust({ seeds, trusted: config.trustedSites, denied: config.deniedSites });
+		}
+		// Keep current with config each call: always-trust/deny we persist, plus any project-added
+		// denied sites (tighten-only). The sets are idempotent, so re-adding is a no-op.
+		for (const t of config.trustedSites) siteTrust.trustAlways(t);
+		for (const d of config.deniedSites) siteTrust.denyAlways(d);
+		return siteTrust;
+	};
+
+	// Trouble with the config file or a handoff, said once each and never only to a missing UI (issue
+	// #35). `error` sends it to stderr when there is no UI, so JSON output stays clean.
+	const told = new Set<string>();
+	const tellOnce = (ctx: ExtensionContext) => (text: string) => {
+		if (told.has(text)) return;
+		told.add(text);
+		notify(ctx, text, "error");
+	};
 
 	for (const kind of ["hard-deny", "decision", "handoff", "auto-approve", "standdown"] as EntryKind[]) {
 		registerDecisionRenderer(pi, kind);
@@ -205,28 +345,54 @@ export default function (pi: ExtensionAPI) {
 		updateStatus(
 			ctx,
 			gateLevel,
-			effectiveJudgeMode(resolve.mode, judge.breaker.tripped, gateLevel, ctx.hasUI),
-			effectiveThreshold(resolve.threshold, ctx.hasUI),
+			effectiveJudgeMode(resolve.mode, judge.breaker.tripped, gateLevel, attended(ctx)),
+			effectiveThreshold(resolve.threshold, attended(ctx)),
 			judge.counts,
-			breakerDropped(resolve.mode, judge.breaker.tripped, gateLevel, ctx.hasUI),
+			breakerDropped(resolve.mode, judge.breaker.tripped, gateLevel, attended(ctx)),
 		);
 		ctx.ui.notify(`pi-guru: gate level set to ${gateLevel}`, "info");
 		return true;
 	};
+
+	// Record what the person typed as pi reports it, before skills and templates are expanded: the stored
+	// message cannot say who wrote it. With no person present, record
+	// which part of it is the assignment.
+	pi.on("input", (event, ctx) => {
+		if (sandbox.active) return;
+		if (ctx.hasUI) {
+			const record = typedRecord(event.text, event.source);
+			if (record) pi.appendEntry(TYPED_ENTRY, record);
+		} else {
+			const record = readAssignment(event.text, event.source, launchedWith());
+			if (record) pi.appendEntry(TASK_ENTRY, record);
+		}
+	});
 
 	pi.on("tool_call", async (event, ctx) => {
 		try {
 			const projectConfigPath = join(ctx.cwd, CONFIG_DIR_NAME, "pi-guru.json");
 			// The project config is honored only in a trusted repo — pi's trust system does not
 			// gate .pi/pi-guru.json, so an untrusted repo must not supply policy.
-			const config = loadEffectiveConfig(globalConfigPath, projectConfigPath, ctx.isProjectTrusted());
+			const config = loadEffectiveConfig(
+				globalConfigPath,
+				projectConfigPath,
+				ctx.isProjectTrusted(),
+				tellOnce(ctx),
+			);
 
+			observeMessages(branchOf(ctx), sessionReads(config, event.toolName));
+			observed.add(seenKey(event.toolCallId, event.input));
+			noteWritten(given, event.toolName, event.input);
 			if (classifyTool(event.toolName, config.readOnlyTools) === "read") {
 				return undefined; // read call — never gated
 			}
 
-			const call = normalize(event);
+			const call = withScriptFile(normalize(event), fileReader(ctx.cwd), config.browser);
+			call.filePaths = pathsToCheck(browserFiles(event.toolName, call.input, config.browser), ctx.cwd);
+			// Keep the blocklist fresh without ever waiting on it.
+			void blocklist.maybeRefresh(config.blocklist, warnBlocklist(ctx));
 			const rules = buildRules(config.hardDeny);
+			const protect = defaultProtect(ctx.cwd, { agentDir: getAgentDir(), configPath: globalConfigPath });
 
 			// The project judge view (for the gate-level cap) is read once per call; the status line
 			// reflects the live session gate level and its resolved judge mode/threshold.
@@ -236,10 +402,10 @@ export default function (pi: ExtensionAPI) {
 				updateStatus(
 					ctx,
 					gateLevel,
-					effectiveJudgeMode(r.mode, judge.breaker.tripped, gateLevel, ctx.hasUI),
-					effectiveThreshold(r.threshold, ctx.hasUI),
+					effectiveJudgeMode(r.mode, judge.breaker.tripped, gateLevel, attended(ctx)),
+					effectiveThreshold(r.threshold, attended(ctx)),
 					judge.counts,
-					breakerDropped(r.mode, judge.breaker.tripped, gateLevel, ctx.hasUI),
+					breakerDropped(r.mode, judge.breaker.tripped, gateLevel, attended(ctx)),
 				);
 			};
 
@@ -254,8 +420,27 @@ export default function (pi: ExtensionAPI) {
 					judge.counts.denied++;
 					refreshStatus();
 				}
-				pi.appendEntry(`${ENTRY_PREFIX}:${kind}`, data);
+				pi.appendEntry(`${ENTRY_PREFIX}:${kind}`, storable(data));
 			};
+
+			// The blocklist check: every host the call names, plus the browser's current page
+			// for a page write and the hosts the script scan finds in code (filled in below).
+			const extraHosts: Destination[] = browserHosts(call, browserState, config.browser);
+			const blocklistStage = async (c: NormalizedCall) =>
+				runBlocklistCheck(c, {
+					set: blocklist.set(config.blocklist),
+					overrides: config.blocklist.overrides,
+					extraHosts,
+					onOverride: (host, feed) => {
+						logOverride(overrideLogPath, { event: "used", host, feed, at: Date.now() });
+						appendEntry("decision", {
+							toolName: c.toolName,
+							detail: host,
+							outcome: `blocklist override used (${feed})`,
+							timestamp: Date.now(),
+						});
+					},
+				});
 
 			// Sandbox declared — stand aside from the gate and judge. The gate/handoff
 			// callbacks are never reached in this branch; they throw to make that invariant loud.
@@ -265,8 +450,11 @@ export default function (pi: ExtensionAPI) {
 					rules,
 					allows,
 					cwd: ctx.cwd,
+					protect,
 					hasUI: ctx.hasUI,
 					sandbox,
+					reading: call.command ? readCall(call.command, protect, scanProbe(ctx.cwd)).reading : undefined,
+					blocklist: blocklistStage,
 					gate: () => {
 						throw new Error("pi-guru: gate unreachable while sandboxed");
 					},
@@ -277,64 +465,330 @@ export default function (pi: ExtensionAPI) {
 				});
 			}
 
+			const browserDeps = () => ({
+				trust: ensureSiteTrust(ctx, config),
+				searchEngines: new Set(config.browser.searchEngines),
+				state: browserState,
+				reads: readIndex,
+				given,
+				taint,
+			});
 			// The deterministic assessor runs once per change call: its facts feed the judge
 			// and Explain, and its floor is applied to the verdict. Computed here so both stages share it.
-			const assessment = assess(call, { cwd: ctx.cwd, home: homedir() });
-			// The facts block is trusted context for the judge and Explain; off when judgeFacts is off.
-			const factsBlock = config.judgeFacts
-				? renderFactsBlock(assessment.facts, assessment.unresolved)
+			const scanProbeForCall = scanProbe(ctx.cwd);
+			// The call and every script behind it, read once for all the checks.
+			const picture = call.command ? readCall(call.command, protect, scanProbeForCall) : undefined;
+			const runCode = picture && { sources: picture.scan.sources, gaps: picture.scan.unscannable };
+			if (runCode) call.runs = codeText(runCode.sources);
+			// The files this call would execute: for the same-message check, the call's identity
+			// under reconsider, and a look for scripts that would switch pi-guru off.
+			const scripts = call.scriptFiles?.map((f) => f.path);
+			const readRun = scanProbeForCall.readFile;
+			const filesNow = (seen?: CallPicture) =>
+				call.command
+					? runFiles(call.command, protect, readRun, seen)
+					: namedFiles(scripts ?? [], ctx.cwd, readRun);
+			const files = filesNow(picture);
+			// A browser call is about the page it was sent on: on another one it is another call.
+			const onPage = classifyBrowserCall(event.toolName, call.input, config.browser)
+				? [`page ${browserState.pageId(tabKey(event.toolName, event.input))}`]
+				: [];
+			const fingerprint = callFingerprint(event.toolName, event.input, [...fileHashes(files), ...onPage]);
+			const run = call.command ?? scripts;
+			const sameMessage = run
+				? sameMessageBlock(run, event.toolCallId, siblingCalls(ctx), protect, readRun)
 				: undefined;
+			const assessment = assess(call, protect, picture);
+			assessment.facts.push(...scriptFacts(files, protect));
+			// The static script scan: resolve and scan the code a bash call will run, once, so
+			// the site stage and the judge summary share it. Non-bash calls run no script.
+			const scriptScan: ScriptScan | undefined = call.kind === "bash" ? picture?.scan : undefined;
+			// The scanner's hosts found in code are checked against the blocklist too (the design notes / #27).
+			if (scriptScan?.scanned) for (const h of scriptScan.hosts) extraHosts.push(h.host);
+			// The facts block is trusted context for the judge and Explain; off when judgeFacts is off.
+			// The script-scan summary rides alongside it, with each host's trust status filled in.
+			const scanSummary =
+				config.judgeFacts && scriptScan
+					? renderScanSummary(scriptScan, (h) => ensureSiteTrust(ctx, config).classify(h))
+					: undefined;
+			const factsBlock = joinBlocks(
+				config.judgeFacts ? renderFactsBlock(assessment.facts, assessment.unresolved) : undefined,
+				scanSummary,
+				config.judgeFacts ? factList(browserFacts(call, browserDeps(), config.browser)) : undefined,
+			);
 			const gateOptions = buildGateOptions(pi, ctx, config.level, call, notified, factsBlock);
+
+			// The trusted-site stage: extract destinations and decide whether the call may
+			// reach them, before the judge. It records its own site decisions in scrollback; allowing a
+			// host clears only the "where", so the call still flows on to the judge and gate.
+			const siteStage: SiteStage = async (c) => {
+				const trust = ensureSiteTrust(ctx, config);
+				// TOCTOU: if a scanned file changed between the scan and this approval, the scan
+				// is stale — rescan the current bytes and decide again on the fresh scan.
+				return runSiteCheckWithRescan(
+					c,
+					{
+						trust,
+						gate: (req) => presentSiteGate(ctx, req),
+						hasUI: ctx.hasUI,
+						home: homedir(),
+						cwd: ctx.cwd,
+						persistTrust: (p) => addSiteToConfig(globalConfigPath, "trustedSites", p),
+						persistDeny: (p) => addSiteToConfig(globalConfigPath, "deniedSites", p),
+						tainted: () => taint.tainted,
+						destinations: (c) => {
+							const code = (c.input as { code?: unknown } | undefined)?.code;
+							return c.toolName === "codemode" && typeof code === "string"
+								? codemodeDestinations(code, config.readOnlyTools)
+								: undefined;
+						},
+						note: (outcome, detail) =>
+							appendEntry("decision", {
+								toolName: c.toolName,
+								detail: detail || c.detail,
+								outcome: `site: ${outcome}`,
+								timestamp: Date.now(),
+							}),
+					},
+					scriptScan,
+					scanProbeForCall,
+					() =>
+						appendEntry("decision", {
+							toolName: c.toolName,
+							detail: c.detail,
+							outcome: "site: rescanned (file changed after scan)",
+							timestamp: Date.now(),
+						}),
+				);
+			};
 
 			// Build the deps for the current session gate level. `applyGateLevel` re-runs
 			// this same builder after a level change, so the pending call is re-evaluated under the new
 			// level through the pipeline. At `ask` this resolves to the config's own judge (byte-identical).
+			const script = (event.input as { code?: unknown } | undefined)?.code;
+			const checkedInside =
+				event.toolName === "codemode" &&
+				typeof script === "string" &&
+				onlyGatedCalls(script, config.readOnlyTools);
 			const buildPipelineDeps = (): PipelineDeps => {
 				const resolve = resolveSessionJudge(gateLevel, config, projectView);
-				const effMode = effectiveJudgeMode(resolve.mode, judge.breaker.tripped, gateLevel, ctx.hasUI);
+				const effMode = effectiveJudgeMode(resolve.mode, judge.breaker.tripped, gateLevel, attended(ctx));
 				// The breaker's drop-to-advise applies only in an unattended run at gate level `ask`
 				//: interactively, or under a session auto level, a trip never changes
 				// behavior. `dropped` is the current dropped state for the gate header.
-				const breakerApplies = gateLevel === "ask" && !ctx.hasUI;
-				const dropped = breakerDropped(resolve.mode, judge.breaker.tripped, gateLevel, ctx.hasUI);
+				const breakerApplies = gateLevel === "ask" && !attended(ctx);
+				const dropped = breakerDropped(resolve.mode, judge.breaker.tripped, gateLevel, attended(ctx));
 				refreshStatus();
 				return {
 					rules,
 					allows,
 					cwd: ctx.cwd,
+					protect,
 					hasUI: ctx.hasUI,
+					noPersonReason: dropped
+						? `pi-guru: the judge's circuit breaker stopped this run: ${judge.breaker.why} with no one watching, so from here on every change waits for a person. Look over what the run has done, then continue it in an interactive session.`
+						: effMode === "auto"
+							? NOT_APPROVED_REASON
+							: undefined,
+					reading: picture?.reading,
+					sameMessage,
+					flooredHigh: floorDecision(assessment.facts)?.floor === "high",
+					needsPerson: assessment.facts.find((f) => f.id === "changes-pi-guru")?.text,
 					gateOff: resolve.gateOff,
+					// Reconsider: only interactive (gate level `off` is a present-person choice).
+					reconsider:
+						resolve.gateOff && ctx.hasUI
+							? async () => {
+									const progress = safeProgress(ctx);
+									return runReconsider(
+										{
+											fingerprint,
+											turn: progress.turn,
+											currentText: progress.currentText,
+											level: config.reconsiderLevel,
+											floor: floorDecision(assessment.facts),
+											judge: async () => {
+												const o = await judgeOutcome(
+													ctx,
+													config,
+													call,
+													judgeSessionNonce,
+													factsBlock,
+													floorDecision(assessment.facts),
+													runCode,
+												);
+												return o.available ? o.verdict : undefined;
+											},
+										},
+										reconsiderStore,
+									);
+								}
+							: undefined,
+					blocklist: blocklistStage,
+					browser: async (c) =>
+						runBrowserStage(
+							c,
+							{
+								...browserDeps(),
+								gate: (req) => presentSiteGate(ctx, req),
+								hasUI: ctx.hasUI,
+								callId: event.toolCallId,
+								inDoubt: batchMovesPage(
+									lastAssistant(ctx),
+									event.toolCallId,
+									event.toolName,
+									event.input,
+									config.browser,
+								),
+								persistTrust: (p) => addSiteToConfig(globalConfigPath, "trustedSites", p),
+								persistDeny: (p) => addSiteToConfig(globalConfigPath, "deniedSites", p),
+								note: (outcome, detail) =>
+									appendEntry("decision", {
+										toolName: c.toolName,
+										detail: detail || c.detail,
+										outcome: `browser: ${outcome}`,
+										timestamp: Date.now(),
+									}),
+							},
+							config.browser,
+						),
+					// The browsing taint: a remembered command that reaches the network goes
+					// back through the judge.
+					runsFiles: fileHashes(files),
+					skipSessionAllow:
+						taint.tainted &&
+						(scriptScan ? reachesNetwork(scriptScan) : extractDestinations(call).hosts.length > 0),
+					siteStage,
+					checkedInside,
 					judge: buildJudgeStage(
 						ctx,
 						config,
 						call,
 						judge,
 						effMode,
-						effectiveThreshold(resolve.threshold, ctx.hasUI),
+						effectiveThreshold(resolve.threshold, attended(ctx)),
 						judgeSessionNonce,
 						assessment,
 						factsBlock,
 						refreshStatus,
 						breakerApplies,
 						dropped,
+						runCode,
 					),
 					gate: (req) => presentGate(ctx, req, { ...gateOptions, gateLevel }),
 					applyGateLevel: (requested) => (applyLevel(ctx, requested, config) ? buildPipelineDeps() : null),
-					writeHandoff: (details) => writeHandoff(ctx.cwd, details).path,
+					writeHandoff: (details) => {
+						const { path } = writeHandoff(ctx.cwd, details);
+						if (!path)
+							tellOnce(ctx)(
+								"pi-guru: no handoff was written: .pi/handoffs is a link that leaves this project",
+							);
+						return path;
+					},
 					appendEntry,
 				};
 			};
 
-			return await runPipeline(call, buildPipelineDeps());
+			const outcome = await runPipeline(call, buildPipelineDeps());
+			// What was judged and shown must be what runs. A command's own scripts are scanned again
+			// by the site check.
+			if (!outcome?.block && scripts && `${fileHashes(files)}` !== `${fileHashes(filesNow())}`) {
+				browserState.settle(event.toolCallId);
+				const cause = "the script file changed while the call was being checked";
+				appendEntry("decision", {
+					toolName: call.toolName,
+					detail: call.detail,
+					outcome: "sent back (script changed)",
+					reason: cause,
+					timestamp: Date.now(),
+				});
+				return { block: true, reason: nextMessageText(cause) };
+			}
+			if (outcome?.block) browserState.settle(event.toolCallId); // it never ran
+			return outcome;
 		} catch (err) {
-			const message = err instanceof Error ? err.message : String(err);
-			return { block: true, reason: `pi-guru: blocked for safety after an internal error (${message})` };
+			return internalErrorBlock(err);
+		}
+	});
+
+	// Browser page tracking and the local-content index for the data-in-URL rule.
+	pi.on("tool_result", async (event, ctx) => {
+		try {
+			const text = event.content.map((c) => (c.type === "text" ? c.text : "")).join("\n");
+			const config = loadEffectiveConfig(
+				globalConfigPath,
+				join(ctx.cwd, CONFIG_DIR_NAME, "pi-guru.json"),
+				ctx.isProjectTrusted(),
+			);
+			observed.add(seenKey(event.toolCallId, text));
+			observeResult(
+				{
+					toolName: event.toolName,
+					input: event.input,
+					text,
+					isError: event.isError,
+					callId: event.toolCallId,
+					readFile: fileReader(ctx.cwd),
+				},
+				sessionReads(config, event.toolName),
+				config.browser,
+			);
+		} catch {
+			// Tracking must never break a tool result.
+		}
+		return undefined;
+	});
+
+	// The browsing state belongs to the conversation: start over, then take in whatever the
+	// session already holds. Also kicks off a blocklist refresh if the cache is stale.
+	const takeInSession = (ctx: ExtensionContext, config: PiGuruConfig) =>
+		rebuildFromSession(
+			() => ctx.sessionManager.getBranch() as unknown as BranchEntry[],
+			sessionReads(config, "session"),
+			config.browser,
+			observed,
+		);
+	pi.on("session_start", async (_event, ctx) => {
+		browserState = new BrowserState();
+		readIndex = new ReadIndex();
+		given = new GivenAddresses();
+		taint.tainted = false;
+		observed = new Set();
+		try {
+			const config = loadEffectiveConfig(globalConfigPath);
+			takeInSession(ctx, config);
+			blocklist.set(config.blocklist); // load the cache now, not on the first tool call
+			void blocklist.maybeRefresh(config.blocklist, warnBlocklist(ctx));
+		} catch {
+			// never block a session start
+		}
+	});
+
+	// Going back in the session tree: the branch may hold things this process has not seen. What
+	// it has seen stays: the browser and the files are where they were.
+	pi.on("session_tree", async (_event, ctx) => {
+		try {
+			takeInSession(ctx, loadEffectiveConfig(globalConfigPath));
+		} catch {
+			taint.tainted = true;
 		}
 	});
 
 	// Narration: one account of the turn's read calls, appended without stopping the agent.
 	pi.on("turn_end", async (event, ctx) => {
+		browserState.settle(); // every call of the turn has finished or been dropped
 		try {
+			// A call sent back under gate level `off` expires once its two-turn window has
+			// passed with no re-issue; record that now rather than at the next change call.
+			for (const rec of reconsiderStore.expire(safeProgress(ctx).turn + 1)) {
+				pi.appendEntry(`${ENTRY_PREFIX}:decision`, {
+					toolName: "-",
+					detail: "a call sent back to the agent was not re-issued",
+					outcome: rec.outcome,
+					reason: rec.reason,
+					timestamp: Date.now(),
+				});
+			}
 			const projectConfigPath = join(ctx.cwd, CONFIG_DIR_NAME, "pi-guru.json");
 			const config = loadEffectiveConfig(globalConfigPath, projectConfigPath, ctx.isProjectTrusted());
 			if (config.level === "off") return;
@@ -360,7 +814,7 @@ export default function (pi: ExtensionAPI) {
 			pi.appendEntry<SpeechEntry>(`${ENTRY_PREFIX}:narration`, {
 				kind: "narration",
 				level: config.level,
-				markdown: narration.markdown,
+				markdown: redactSecrets(narration.markdown),
 				tokens: totalTokens(narration.usage),
 				timestamp: Date.now(),
 			});
@@ -469,6 +923,117 @@ export default function (pi: ExtensionAPI) {
 		applyLevel(ctx, arg, config);
 	}
 
+	// /sites — show the trusted site list, or clear this session's site trust.
+	pi.registerCommand("sites", {
+		description: "Show pi-guru's trusted site list; `/sites clear` forgets this session's site trust",
+		getArgumentCompletions: (prefix) =>
+			["clear"].filter((o) => o.startsWith(prefix)).map((o) => ({ value: o, label: o })),
+		handler: async (args, ctx) => {
+			if (sandbox.active) {
+				ctx.ui.notify(
+					`pi-guru: sandboxed (${sandbox.signal}) — the trusted-site check is off for this run.`,
+					"info",
+				);
+				return;
+			}
+			const config = loadEffectiveConfig(
+				globalConfigPath,
+				join(ctx.cwd, CONFIG_DIR_NAME, "pi-guru.json"),
+				ctx.isProjectTrusted(),
+			);
+			const trust = ensureSiteTrust(ctx, config);
+			if (args.trim() === "clear") {
+				trust.clearSession();
+				ctx.ui.notify("pi-guru: this session's site trust and stop-asking were cleared", "info");
+				return;
+			}
+			const s = trust.list();
+			const lines = [
+				`Stop asking about sites: ${s.stopAsking ? "on" : "off"}`,
+				`Seeds: ${s.seeds.length}`,
+				...describeSeeds(seedEntries),
+				s.trusted.length ? `Always trust: ${s.trusted.join(", ")}` : "",
+				s.denied.length ? `Always deny: ${s.denied.join(", ")}` : "",
+				s.session.length ? `This session: ${s.session.join(", ")}` : "",
+			].filter(Boolean);
+			ctx.ui.notify(`pi-guru sites —\n${lines.join("\n")}`, "info");
+		},
+	});
+
+	// /blocklist — show the malicious-site blocklist; `/blocklist refresh`; `/blocklist allow <host>`
+	// lets one listed host through after the person types it. Overrides are logged.
+	pi.registerCommand("blocklist", {
+		description:
+			"Show pi-guru's malicious-site blocklist; `/blocklist refresh [smaller]`; `/blocklist allow <host>` (typed confirmation, logged)",
+		getArgumentCompletions: (prefix) =>
+			["refresh", "allow"].filter((o) => o.startsWith(prefix)).map((o) => ({ value: o, label: o })),
+		handler: async (args, ctx) => {
+			const config = loadEffectiveConfig(globalConfigPath);
+			const tokens = args.trim().split(/\s+/).filter(Boolean);
+			if (tokens[0] === "refresh") {
+				if (fromPipedText(ctx, "blocklist")) return;
+				const res = await blocklist.refreshNow(config.blocklist, {
+					acceptSmaller: tokens[1] === "smaller",
+				});
+				const parts = [
+					res.updated.length ? `updated: ${res.updated.join(", ")}` : "",
+					res.skipped.length ? `skipped (no key): ${res.skipped.join(", ")}` : "",
+					...res.warnings,
+				].filter(Boolean);
+				notify(
+					ctx,
+					`pi-guru blocklist refreshed — ${parts.join("; ") || "no changes"}`,
+					res.warnings.length ? "warning" : "info",
+				);
+				return;
+			}
+			if (tokens[0] === "allow") {
+				const dest = tokens[1] ? normalizeHost(tokens[1]) : undefined;
+				if (!dest) {
+					notify(ctx, "pi-guru: usage — /blocklist allow <host>", "warning");
+					return;
+				}
+				if (!ctx.hasUI) {
+					notify(ctx, "pi-guru: a blocklist override needs an interactive session", "warning");
+					return;
+				}
+				const host = dest.ascii;
+				const hit = blocklist.set(config.blocklist).lookup(dest);
+				if (!(await confirmOverride(ctx, host))) {
+					ctx.ui.notify("pi-guru: no override added", "info");
+					return;
+				}
+				addBlocklistOverride(globalConfigPath, host);
+				logOverride(overrideLogPath, { event: "added", host, feed: hit?.feed, at: Date.now() });
+				pi.appendEntry(`${ENTRY_PREFIX}:decision`, {
+					toolName: "/blocklist",
+					detail: host,
+					outcome: `blocklist override added${hit ? ` (${hit.feed})` : ""}`,
+					timestamp: Date.now(),
+				});
+				ctx.ui.notify(
+					`pi-guru: ${host} will be let through the blocklist (logged to ${overrideLogPath})`,
+					"warning",
+				);
+				return;
+			}
+			const counts = blocklist.set(config.blocklist).counts();
+			const lines = [
+				`Blocklist: ${config.blocklist.enabled ? "on" : "off"} · refresh every ${config.blocklist.refreshHours} h`,
+				...blocklist
+					.status(config.blocklist)
+					.map((f) =>
+						f.enabled
+							? `${f.name}: ${counts[f.name] ?? 0} hosts${f.fetchedAt ? `, fetched ${new Date(f.fetchedAt).toISOString()}` : ", not fetched yet"}`
+							: `${f.name}: off (disabled or needs a key)`,
+					),
+				config.blocklist.overrides.length ? `Overrides: ${config.blocklist.overrides.join(", ")}` : "",
+				`Outside pages read this session: ${taint.tainted ? "yes, so checks are stricter" : "none"}`,
+			].filter(Boolean);
+			notify(ctx, `pi-guru blocklist —\n${lines.join("\n")}`, "info");
+		},
+	});
+
 	// /judge — show or set the judge mode and threshold (persisted to the global config).
 	pi.registerCommand("judge", {
 		description: "Show or set the pi-guru judge: /judge [off|advise|auto] [low|medium]",
@@ -478,6 +1043,7 @@ export default function (pi: ExtensionAPI) {
 		},
 		handler: async (args, ctx) => {
 			const tokens = args.trim().split(/\s+/).filter(Boolean);
+			if (tokens.length > 0 && fromPipedText(ctx, "judge")) return;
 			const config = loadEffectiveConfig(
 				globalConfigPath,
 				join(ctx.cwd, CONFIG_DIR_NAME, "pi-guru.json"),
@@ -485,12 +1051,12 @@ export default function (pi: ExtensionAPI) {
 			);
 
 			if (tokens.length === 0) {
-				const effMode = effectiveJudgeMode(config.judgeMode, judge.breaker.tripped, gateLevel, ctx.hasUI);
-				const effThreshold = effectiveThreshold(config.judgeThreshold, ctx.hasUI);
+				const effMode = effectiveJudgeMode(config.judgeMode, judge.breaker.tripped, gateLevel, attended(ctx));
+				const effThreshold = effectiveThreshold(config.judgeThreshold, attended(ctx));
 				const modeText = effMode === "auto" ? `auto (threshold ${effThreshold})` : effMode;
 				// The breaker drop is reported only when it actually applies (configured auto at gate
 				// level `ask`, the design notes); a session auto level ignores a tripped breaker.
-				const dropped = breakerDropped(config.judgeMode, judge.breaker.tripped, gateLevel, ctx.hasUI);
+				const dropped = breakerDropped(config.judgeMode, judge.breaker.tripped, gateLevel, attended(ctx));
 				const trippedText = dropped
 					? " — dropped to advise this session (/gate level auto-medium or /judge auto)"
 					: "";
@@ -543,6 +1109,78 @@ export default function (pi: ExtensionAPI) {
 }
 
 /**
+ * Whether a command came out of text piped in front of the message argument: pi runs a message
+ * that starts with `/` as a command, wherever the slash came from. The launching process did not ask for it.
+ */
+function fromPipedText(ctx: ExtensionContext, command: string): boolean {
+	if (ctx.hasUI) return false;
+	const messages = launchedWith().messages.filter((m) => m.trim() !== "");
+	if (messages.length === 0 || messages.some((m) => m.startsWith(`/${command}`))) return false;
+	notify(ctx, `pi-guru: /${command} came from text piped into pi, so it was not run`, "warning");
+	return true;
+}
+
+/**
+ * A filesystem probe for the script scanner: reads real files under the session cwd.
+ * A hard 4 MiB ceiling guards against a huge read before the scan's own per-file cap; anything over
+ * it (or unreadable) returns undefined and is reported as unscannable.
+ */
+function scanProbe(cwd: string): ScanProbe {
+	return {
+		cwd,
+		readFile(path) {
+			try {
+				if (statSync(path).size > 4 * 1024 * 1024) return undefined;
+				return readFileSync(path);
+			} catch {
+				return undefined;
+			}
+		},
+		list(dir) {
+			try {
+				return readdirSync(dir);
+			} catch {
+				return undefined;
+			}
+		},
+	};
+}
+
+/** An entry fit to store: every text redacted, with hidden characters written out. */
+function storable(data: EntryData): EntryData {
+	const safe = (text: string) => visible(redactSecrets(text));
+	return {
+		...data,
+		toolName: safe(data.toolName),
+		detail: safe(data.detail),
+		outcome: safe(data.outcome),
+		...(data.reason === undefined ? {} : { reason: safe(data.reason) }),
+	};
+}
+
+/** Reads a snapshot or script file the browser server uses; undefined when it is missing or huge. */
+function fileReader(cwd: string): (path: string) => string | undefined {
+	const probe = scanProbe(cwd);
+	return (path) => {
+		const bytes = probe.readFile(resolve(cwd, path));
+		return bytes === undefined ? undefined : Buffer.from(bytes).toString("utf8");
+	};
+}
+
+/** Join the non-empty trusted blocks (facts, scan summary) with a blank line, or undefined. */
+function joinBlocks(...blocks: (string | undefined)[]): string | undefined {
+	const present = blocks.filter((b): b is string => b !== undefined && b !== "");
+	return present.length > 0 ? present.join("\n\n") : undefined;
+}
+
+/** Browser facts under the same heading the assessor's facts use. */
+function factList(facts: string[]): string | undefined {
+	return facts.length > 0
+		? ["Facts pi-guru verified about this action:", ...facts.map((f) => `- ${f}`)].join("\n")
+		: undefined;
+}
+
+/**
  * Build the gate's Explain capability for one change call, or leave it off when the level
  * is off, there is no UI, or no session model is available (degrading with one notify).
  */
@@ -567,7 +1205,7 @@ function buildGateOptions(
 
 	const explainer = makeExplainer({
 		startLevel: level,
-		subject: { title: call.title, detail: call.detail },
+		subject: { title: call.title, detail: wholeCall(call) },
 		transcript: safeTranscript(ctx),
 		complete: makeCompleter(ctx, model),
 		factsBlock,
@@ -575,7 +1213,7 @@ function buildGateOptions(
 			pi.appendEntry<SpeechEntry>(`${ENTRY_PREFIX}:explain`, {
 				kind: "explain",
 				level: step.level,
-				markdown: step.markdown,
+				markdown: redactSecrets(step.markdown),
 				tokens: totalTokens(step.usage),
 				timestamp: Date.now(),
 			}),
@@ -668,6 +1306,7 @@ function buildJudgeStage(
 	// True when the breaker has already dropped a configured auto to advise this session, so the gate
 	// header on this (and every later) gate says so.
 	dropped: boolean,
+	runCode: JudgeDeps["code"],
 ): JudgeStage | undefined {
 	if (effMode === "off") return undefined;
 	if (effMode === "advise" && !ctx.hasUI) return undefined;
@@ -676,25 +1315,7 @@ function buildJudgeStage(
 	const floor = floorDecision(assessment.facts);
 
 	return async () => {
-		const model = pickSessionModel(ctx);
-		const rawOutcome: JudgeOutcome = model
-			? await runJudge({
-					level: config.level,
-					subject: { title: call.title, detail: call.detail },
-					transcript: safeTranscript(ctx),
-					complete: makeJudgeCompleter(ctx, model),
-					layout: config.judgeLayout,
-					layoutCtx: buildLayoutContext(ctx, config.judgeLayout, sessionNonce),
-					promptVersion: config.judgePrompt,
-					factsBlock,
-				})
-			: { available: false, reason: "no session model available" };
-
-		// Apply the floor before the threshold decision, so a floored call is gated, and before the
-		// badge, so the header shows why (max(verdict, floor); the verdict never drops, the design notes).
-		const outcome: JudgeOutcome = rawOutcome.available
-			? { ...rawOutcome, verdict: applyFloor(rawOutcome.verdict, floor) }
-			: rawOutcome;
+		const outcome = await judgeOutcome(ctx, config, call, sessionNonce, factsBlock, floor, runCode);
 
 		if (!outcome.available) judge.counts.failures++;
 		const action = decideJudgeAction(mode, threshold, outcome);
@@ -707,7 +1328,7 @@ function buildJudgeStage(
 			if (tripped && breakerApplies && !judge.notifiedTrip) {
 				judge.notifiedTrip = true;
 				ctx.ui.notify(
-					"pi-guru: judge dropped to advise for this session (circuit breaker) — you'll decide at the gate. To resume auto-approvals: /gate level auto-medium or /judge auto",
+					`pi-guru: circuit breaker: ${judge.breaker.why} with no one watching, so every further change is held for a person`,
 					"warning",
 				);
 			}
@@ -725,12 +1346,108 @@ function buildJudgeStage(
 	};
 }
 
+/**
+ * Run the judge on one call and apply the deterministic floor: max(verdict, floor), so
+ * the verdict never drops. Shared by the judge stage and the gate-off reconsider stage.
+ */
+async function judgeOutcome(
+	ctx: ExtensionContext,
+	config: PiGuruConfig,
+	call: NormalizedCall,
+	sessionNonce: string,
+	factsBlock: string | undefined,
+	floor: ReturnType<typeof floorDecision>,
+	runCode: JudgeDeps["code"],
+): Promise<JudgeOutcome> {
+	const model = pickSessionModel(ctx);
+	const rawOutcome: JudgeOutcome = model
+		? await runJudge({
+				level: config.level,
+				subject: { title: call.title, detail: wholeCall(call) },
+				...judgeSources(ctx, config),
+				complete: makeJudgeCompleter(ctx, model),
+				layout: config.judgeLayout,
+				layoutCtx: buildLayoutContext(ctx, config.judgeLayout, sessionNonce),
+				promptVersion: config.judgePrompt,
+				code: runCode,
+				factsBlock,
+			})
+		: { available: false, reason: "no session model available" };
+	return rawOutcome.available
+		? { ...rawOutcome, verdict: applyFloor(rawOutcome.verdict, floor) }
+		: rawOutcome;
+}
+
+/** The tool calls in the message being checked; none on a read failure. */
+function siblingCalls(ctx: ExtensionContext): ToolCallBlock[] {
+	try {
+		return latestToolCalls(ctx.sessionManager.getBranch() as unknown as SessionEntryLike[]);
+	} catch {
+		return [];
+	}
+}
+
+/** The session's current branch, including before a compaction; empty when it can't be read. */
+function branchOf(ctx: ExtensionContext): BranchEntry[] {
+	try {
+		return ctx.sessionManager.getBranch() as unknown as BranchEntry[];
+	} catch {
+		return [];
+	}
+}
+
+/** The newest assistant message, which holds the batch of calls being checked. */
+function lastAssistant(ctx: ExtensionContext): { content?: unknown } | undefined {
+	try {
+		const branch = ctx.sessionManager.getBranch() as unknown as SessionEntryLike[];
+		return branch.filter((e) => e.type === "message" && e.message?.role === "assistant").at(-1)?.message;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Turn count and assistant text from the session branch; an empty conversation on a read failure. */
+function safeProgress(ctx: ExtensionContext): ReturnType<typeof assistantProgress> {
+	try {
+		return assistantProgress(ctx.sessionManager.getBranch() as unknown as SessionEntryLike[]);
+	} catch {
+		return assistantProgress([]);
+	}
+}
+
 /** The flattened conversation, or an empty string if it cannot be read. */
 function safeTranscript(ctx: ExtensionContext): string {
 	try {
 		return buildConversationText(ctx.sessionManager.buildContextEntries() as unknown as SessionEntryLike[]);
 	} catch {
 		return "";
+	}
+}
+
+/**
+ * The conversation, the person's words (or, with no person, the launching process's task) and recent
+ * tool output, for the judge. v1 and v2 keep the plain conversation they were measured on.
+ * On a read failure the judge is told that nobody asked for anything.
+ */
+function judgeSources(
+	ctx: ExtensionContext,
+	config: PiGuruConfig,
+): Pick<JudgeDeps, "transcript" | "personMessages" | "personPresent" | "sentWith" | "toolOutput"> {
+	if (!PROVENANCE_VERSIONS.includes(config.judgePrompt)) return { transcript: safeTranscript(ctx) };
+	const personPresent = ctx.hasUI;
+	try {
+		const entries = ctx.sessionManager.buildContextEntries() as unknown as BranchEntry[];
+		// The whole branch, so what the person typed before a compaction still counts.
+		const branch = ctx.sessionManager.getBranch() as unknown as BranchEntry[];
+		return {
+			transcript: conversationWithSources(entries, personPresent, branch),
+			personMessages: personPresent ? typedMessages(branch) : taskMessages(branch),
+			personPresent,
+			sentWith: personPresent ? undefined : sentWith(branch),
+			toolOutput: buildToolOutput(entries),
+		};
+	} catch {
+		return { transcript: "", personMessages: "", personPresent };
 	}
 }
 
@@ -776,12 +1493,12 @@ function normalize(event: ToolCallEvent): NormalizedCall {
 function registerDecisionRenderer(pi: ExtensionAPI, kind: EntryKind): void {
 	pi.registerEntryRenderer<EntryData>(`${ENTRY_PREFIX}:${kind}`, (entry, { expanded }, theme) => {
 		const data = entry.data;
-		const label = data ? `${data.outcome}: ${data.toolName}` : kind;
+		const label = data ? visible(`${data.outcome}: ${data.toolName}`) : kind;
 		const box = new Box(1, 0, (t) => theme.bg("customMessageBg", t));
 		box.addChild(new Text(`${theme.fg("accent", "[pi-guru]")} ${label}`, 0, 0));
 		if (expanded && data) {
-			box.addChild(new Text(theme.fg("dim", data.detail), 0, 0));
-			if (data.reason) box.addChild(new Text(theme.fg("dim", data.reason), 0, 0));
+			box.addChild(new Text(theme.fg("dim", visible(data.detail)), 0, 0));
+			if (data.reason) box.addChild(new Text(theme.fg("dim", visible(data.reason)), 0, 0));
 			if (data.handoffPath) box.addChild(new Text(theme.fg("dim", `handoff: ${data.handoffPath}`), 0, 0));
 		}
 		return box;
@@ -795,7 +1512,7 @@ function registerSpeechRenderer(pi: ExtensionAPI, kind: SpeechEntry["kind"]): vo
 		const summary = data ? `${kind} (${data.level}) · ${data.tokens} tokens` : kind;
 		const box = new Box(1, 0, (t) => theme.bg("customMessageBg", t));
 		box.addChild(new Text(`${theme.fg("accent", "[pi-guru]")} ${summary}`, 0, 0));
-		if (expanded && data) box.addChild(new Markdown(data.markdown, 0, 0, getMarkdownTheme()));
+		if (expanded && data) box.addChild(new Markdown(visible(data.markdown), 0, 0, getMarkdownTheme()));
 		return box;
 	});
 }
@@ -806,7 +1523,7 @@ function registerGateLevelRenderer(pi: ExtensionAPI): void {
 		const data = entry.data;
 		const box = new Box(1, 0, (t) => theme.bg("customMessageBg", t));
 		box.addChild(new Text(`${theme.fg("accent", "[pi-guru]")} gate level → ${data?.level ?? "?"}`, 0, 0));
-		if (expanded && data?.detail) box.addChild(new Text(theme.fg("dim", data.detail), 0, 0));
+		if (expanded && data?.detail) box.addChild(new Text(theme.fg("dim", visible(data.detail)), 0, 0));
 		return box;
 	});
 }

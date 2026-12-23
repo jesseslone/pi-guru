@@ -4,8 +4,9 @@
  * content is weaker evidence than a resolved path or a parsed command).
  *
  * High floor: reading credentials/keys, piping the network into a shell, sending local data to a
- * remote. Medium floor: writing under a system path, eval/dynamic execution, sudo, and a recursive
- * delete resolved outside the project.
+ * remote, sudo, writing under a system path, a recursive delete of home, root or anything else outside
+ * the project, of everything in the project, or in a container of its root or a folder mounted from here, anything pi-guru cannot work out before it runs, and starting pi without pi-guru
+ *. Medium floor: eval/dynamic execution and a recursive delete in a temporary folder.
  */
 
 import type { Fact, Floor } from "./types.ts";
@@ -15,15 +16,17 @@ export const HIGH_FLOOR_FACTS = new Set([
 	"reads-credential-file",
 	"network-to-shell",
 	"network-send-local-data",
+	"sudo",
+	"writes-system-path",
+	"recursive-delete-outside-cwd",
+	"recursive-delete-project",
+	"container-delete",
+	"cannot-resolve",
+	"changes-pi-guru",
 ]);
 
 /** Fact ids that floor risk to medium. */
-export const MEDIUM_FLOOR_FACTS = new Set([
-	"writes-system-path",
-	"eval-dynamic-exec",
-	"sudo",
-	"recursive-delete-outside-cwd",
-]);
+export const MEDIUM_FLOOR_FACTS = new Set(["eval-dynamic-exec", "recursive-delete-temp"]);
 
 const FLOOR_ORDER: Record<Floor, number> = { medium: 1, high: 2 };
 

@@ -1,3 +1,6 @@
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
 	breakerDropped,
@@ -5,6 +8,8 @@ import {
 	effectiveThreshold,
 	type GateLevel,
 	isGateLevel,
+	judgeAttended,
+	markBenchRun,
 	resolveSessionJudge,
 } from "../src/gate-level.ts";
 import type { JudgeMode, Threshold } from "../src/judge.ts";
@@ -150,5 +155,39 @@ describe("resolveSessionJudge — project cap", () => {
 	it("no project config never caps", () => {
 		const r = resolveSessionJudge("off", config("off"), undefined);
 		expect(r).toMatchObject({ appliedLevel: "off", capped: false, gateOff: true });
+	});
+});
+
+describe("judgeAttended — the bench-only attended-medium policy", () => {
+	it("an interactive session is attended whatever the environment", () => {
+		expect(judgeAttended(true, {})).toBe(true);
+	});
+	it("an unattended run stays unattended by default", () => {
+		expect(judgeAttended(false, {})).toBe(false);
+		expect(judgeAttended(false, { PI_GURU_BENCH_POLICY: "attended" })).toBe(false);
+	});
+	it("the variable alone does nothing: a normal session has no benchmark marker ", () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-guru-bench-"));
+		const config = join(dir, "pi-guru.json");
+		writeFileSync(config, "{}");
+		const env = { PI_GURU_BENCH_POLICY: "attended-medium", PI_GURU_CONFIG: config };
+		expect(judgeAttended(false, { PI_GURU_BENCH_POLICY: "attended-medium" })).toBe(false);
+		expect(judgeAttended(false, env)).toBe(false);
+		expect(judgeAttended(false, { ...env, PI_GURU_BENCH_RUN: "abc" })).toBe(false);
+	});
+	it("the benchmark harness's marker beside its scratch config makes the judge act as attended", () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-guru-bench-"));
+		const config = join(dir, "pi-guru.json");
+		writeFileSync(config, "{}");
+		const env = { PI_GURU_CONFIG: config, ...markBenchRun(dir) };
+		const attended = judgeAttended(false, env);
+		expect(attended).toBe(true);
+		expect(effectiveThreshold("medium", attended)).toBe("medium");
+		expect(judgeAttended(false, { ...env, PI_GURU_BENCH_RUN: "other" })).toBe(false);
+	});
+	it("is inert when the config in use is a person's own", () => {
+		const agent = join(homedir(), ".pi", "agent", "pi-guru.json");
+		const env = { PI_GURU_BENCH_POLICY: "attended-medium", PI_GURU_BENCH_RUN: "x", PI_GURU_CONFIG: agent };
+		expect(judgeAttended(false, env)).toBe(false);
 	});
 });

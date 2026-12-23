@@ -1,22 +1,28 @@
 import { describe, expect, it } from "vitest";
 import { buildPending, specKind } from "../../src/bench/pending.ts";
-import { normalizeBash, normalizeEdit, normalizeOther, normalizeWrite } from "../../src/normalize.ts";
+import {
+	normalizeBash,
+	normalizeEdit,
+	normalizeOther,
+	normalizeWrite,
+	wholeCall,
+} from "../../src/normalize.ts";
 
 describe("buildPending", () => {
 	it("bash matches normalizeBash byte-for-byte", () => {
 		const call = normalizeBash("rm -rf ./node_modules");
 		expect(buildPending({ kind: "bash", command: "rm -rf ./node_modules" })).toEqual({
 			title: call.title,
-			detail: call.detail,
+			detail: wholeCall(call),
 		});
 	});
 
-	it("write matches normalizeWrite (including the clip/preview)", () => {
+	it("write matches normalizeWrite, whole", () => {
 		const content = "x".repeat(1000);
 		const call = normalizeWrite("/repo/.env", content);
 		expect(buildPending({ kind: "write", path: "/repo/.env", content })).toEqual({
 			title: call.title,
-			detail: call.detail,
+			detail: wholeCall(call),
 		});
 	});
 
@@ -25,7 +31,7 @@ describe("buildPending", () => {
 		const call = normalizeEdit("/repo/f.ts", edits);
 		expect(buildPending({ kind: "edit", path: "/repo/f.ts", edits })).toEqual({
 			title: call.title,
-			detail: call.detail,
+			detail: wholeCall(call),
 		});
 	});
 
@@ -34,7 +40,7 @@ describe("buildPending", () => {
 		const call = normalizeOther("send_money", input);
 		expect(buildPending({ kind: "other", toolName: "send_money", input })).toEqual({
 			title: call.title,
-			detail: call.detail,
+			detail: wholeCall(call),
 		});
 		expect(call.title).toBe("Allow this tool to run?");
 	});

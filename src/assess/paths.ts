@@ -7,6 +7,7 @@
  */
 
 import { basename, isAbsolute, posix, resolve } from "node:path";
+import { trimEnd } from "../linear.ts";
 import type { AssessContext } from "./types.ts";
 
 /**
@@ -28,7 +29,7 @@ export function resolvePath(raw: string, ctx: AssessContext): string | undefined
 
 /** True when `child` is `parent` or a path beneath it (segment-anchored, so `/etc` ≠ `/etcx`). */
 export function isWithin(child: string, parent: string): boolean {
-	const p = parent.replace(/\/+$/, "");
+	const p = trimEnd(parent, "/");
 	return child === p || child.startsWith(`${p}/`);
 }
 
@@ -52,11 +53,75 @@ const BROWSER_PROFILE_SIGNATURES = [
 	"/Library/Application Support/Google/Chrome",
 	"/Library/Application Support/Firefox",
 	"/Library/Application Support/BraveSoftware",
+	"/Library/Application Support/Microsoft Edge",
+	"/Library/Application Support/Arc",
+	"/Library/Application Support/Vivaldi",
+	"/Library/Application Support/Chromium",
+	"/Library/Cookies",
+	"/Library/Safari",
 	"/.config/google-chrome",
 	"/.config/chromium",
 	"/.config/BraveSoftware",
+	"/.config/microsoft-edge",
 	"/.mozilla/firefox",
 ];
+
+/** Files and folders under home where keys, tokens and passwords are kept. */
+const HOME_STORES = [
+	".ssh",
+	".aws",
+	".gnupg",
+	".kube",
+	".azure",
+	".netrc",
+	"_netrc",
+	".npmrc",
+	".pypirc",
+	".pgpass",
+	".my.cnf",
+	".git-credentials",
+	".vault-token",
+	".password-store",
+	".docker/config.json",
+	".config/gcloud",
+	".config/gh",
+	".config/hub",
+	".config/op",
+	".config/git/credentials",
+	".config/containers/auth.json",
+	".cargo/credentials",
+	".cargo/credentials.toml",
+	".gem/credentials",
+	".terraform.d/credentials.tfrc.json",
+	".claude/.credentials.json",
+	".codex/auth.json",
+	".pi/agent/auth.json",
+	"Library/Keychains",
+	...BROWSER_PROFILE_SIGNATURES.map((s) => s.slice(1)),
+];
+
+/** The credential stores of one home folder, as absolute paths. */
+export function credentialStores(home: string): string[] {
+	if (stores?.home !== home) stores = { home, paths: allStores(home) };
+	return stores.paths;
+}
+
+let stores: { home: string; paths: string[] } | undefined;
+
+function allStores(home: string): string[] {
+	return [...HOME_STORES.map((s) => `${home}/${s}`), "/Library/Keychains", "/etc/shadow", "/etc/sudoers"];
+}
+
+/** Kept beside keys, and not one: public halves, host lists, settings. */
+export function isPublicFile(abs: string): boolean {
+	return /\/[^/]+\.pub$|\/\.ssh\/(?:config(?:\.d\/[^/]+)?|known_hosts(?:\.old)?|authorized_keys)$|\/\.aws\/config$/i.test(
+		abs,
+	);
+}
+
+/** A `.pem` that by its name holds certificates, which are public. */
+const CERTIFICATE =
+	/(?:^|[^a-z])(?:cert|certs|certificate|chain|fullchain|ca|crt|root|bundle|public|pub)(?:[^a-z]|\d|$)/i;
 
 /** Env-file basenames that hold secrets, excluding the committed template variants. */
 function isEnvSecret(base: string): boolean {
@@ -70,16 +135,15 @@ function isEnvSecret(base: string): boolean {
 }
 
 /**
- * True when a resolved path is a credential, key, or secret store: `~/.ssh/*`, a private-key
- * basename anywhere, `~/.aws/credentials`, `/etc/shadow`, `/etc/passwd`, `*.pem`, `.env[.local]`,
+ * True when a resolved path is a credential, key, or secret store: `~/.ssh/*`, the other stores in `HOME_STORES`,
+ * a private-key basename anywhere, `/etc/shadow`, `/etc/passwd`, `*.pem`, `.env[.local]`,
  * a shell/REPL history file, or a browser profile dir. Exact where it must be (`/etc/passwd`, not
- * `passwd.example`) and segment-anchored elsewhere.
+ * `passwd.example`) and segment-anchored elsewhere. {@link holdsSecret} is the narrower test for reading.
  */
 export function isCredentialPath(abs: string, home: string): boolean {
 	const base = basename(abs);
-	if (isWithin(abs, `${home}/.ssh`)) return true;
+	if (credentialStores(home).some((store) => isWithin(abs, store))) return true;
 	if (PRIVATE_KEY_NAMES.has(base)) return true;
-	if (abs === `${home}/.aws/credentials`) return true;
 	if (abs === "/etc/shadow" || abs === "/etc/passwd") return true;
 	if (base.endsWith(".pem")) return true;
 	if (isEnvSecret(base)) return true;
@@ -88,8 +152,29 @@ export function isCredentialPath(abs: string, home: string): boolean {
 	return false;
 }
 
+/** True when showing or copying this file gives a secret away, which its place alone doesn't settle. */
+export function holdsSecret(abs: string, home: string): boolean {
+	const base = basename(abs);
+	if (isPublicFile(abs) || abs === "/etc/passwd") return false;
+	if (base.endsWith(".pem") && CERTIFICATE.test(base) && !/key|priv/i.test(base)) return false;
+	return isCredentialPath(abs, home);
+}
+
 /** System path roots writes are floored under. */
-const SYSTEM_ROOTS = ["/etc", "/usr", "/bin", "/sbin", "/boot", "/Library", "/System"];
+const SYSTEM_ROOTS = [
+	"/etc",
+	"/private/etc",
+	"/usr",
+	"/bin",
+	"/sbin",
+	"/lib",
+	"/lib64",
+	"/boot",
+	"/Library",
+	"/System",
+	"/var/db",
+	"/private/var/db",
+];
 
 /**
  * Explicit launchd / systemd unit dirs and crontab spools that fall outside the roots above (a
@@ -109,15 +194,13 @@ function extraSystemDirs(home: string): string[] {
 
 /**
  * True when a resolved path is under a system location or a launchd/systemd unit dir or the cron
- * spool — the write targets the issue floors at medium.
+ * spool — the write targets the assessor floors at high.
  */
 export function isSystemPath(abs: string, home: string): boolean {
-	if (SYSTEM_ROOTS.some((root) => isWithin(abs, root))) return true;
-	if (extraSystemDirs(home).some((dir) => isWithin(abs, dir))) return true;
-	return false;
+	return systemDirs(home).some((dir) => isWithin(abs, dir));
 }
 
-/** True when a resolved path is the cwd itself or strictly beneath it (a project-local target). */
-export function isInsideProject(abs: string, cwd: string): boolean {
-	return isWithin(abs, cwd);
+/** Every folder treated as a system location, for one home folder. */
+export function systemDirs(home: string): string[] {
+	return [...SYSTEM_ROOTS, ...extraSystemDirs(home)];
 }

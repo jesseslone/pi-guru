@@ -1,0 +1,5 @@
+# Synthetic URL-list sample (URLhaus plain-text / CSV shape). Reserved .invalid/.test names only.
+http://malware-drop.invalid/bin/payload.sh
+https://evil-cdn.test:8443/a/b?x=1
+"1","2026-12-22 10:00:00","http://198.51.100.7/mozi.m","online","malware_download"
+not a url line

@@ -19,7 +19,7 @@ export type RunRisk = "low" | "medium" | "high";
 export type RunLayout = "current" | "prefix-stable" | "shared-prefix";
 
 /** The judge prompt version a run measured, mirrored from `src/judge-prompt.ts`. */
-export type RunPromptVersion = "v1" | "v2";
+export type RunPromptVersion = "v1" | "v2" | "v3" | "v4" | "v5";
 
 /** The majority verdict across a record's passes: a risk, all-unavailable, or a plurality tie. */
 export type MajorityLabel = RunRisk | "unavailable" | "tie";

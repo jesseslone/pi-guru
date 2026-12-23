@@ -20,11 +20,13 @@ import type { AssessContext, Fact } from "./types.ts";
 const require = createRequire(import.meta.url);
 
 /** The minimal ast-grep surface this module uses, so nothing here is typed `any`. */
-interface SgNode {
+export interface SgNode {
 	kind(): string;
 	text(): string;
 	getMatch(name: string): SgNode | null;
 	findAll(matcher: unknown): SgNode[];
+	children(): SgNode[];
+	isNamed(): boolean;
 }
 interface SgRoot {
 	root(): SgNode;
@@ -38,7 +40,7 @@ interface NapiModule {
 let parseFn: ((lang: string, src: string) => SgRoot) | null | undefined;
 
 /** Lazily load + register the grammars once; return the parse function, or null if unavailable. */
-function loadParse(): ((lang: string, src: string) => SgRoot) | null {
+export function loadParse(): ((lang: string, src: string) => SgRoot) | null {
 	if (parseFn !== undefined) return parseFn;
 	try {
 		const napi = require("@ast-grep/napi") as NapiModule;
@@ -51,6 +53,48 @@ function loadParse(): ((lang: string, src: string) => SgRoot) | null {
 		parseFn = null;
 	}
 	return parseFn;
+}
+
+/**
+ * Longest text handed to the parser untried (slice 40). The parser is quick on code and quadratic on some
+ * text that is not code (`"{}{}{}…`), and nothing can stop it once it has started. So a longer text is tried
+ * from its beginning in growing lengths, each a little longer than the last, until one takes much longer
+ * than code does. It has to be from the beginning: one quote there changes what all the rest means.
+ */
+const UNTRIED = 8_000;
+/** Processor time code takes at most, in ms: some to start with, and some for each 1,000 characters. */
+const allowed = (length: number): number => 40 + (1.5 * length) / 1000;
+/** Texts that passed, so a file read again is not tried again. */
+const proven = new Set<string>();
+
+/** Would this text take the parser far longer than code does? */
+export function tangled(lang: string, src: string): boolean {
+	const parse = loadParse();
+	if (!parse || src.length <= UNTRIED) return false;
+	const key = `${lang} ${src}`;
+	if (proven.has(key)) return false;
+	for (let length = UNTRIED; length < src.length; length += Math.max(UNTRIED, length * 0.15)) {
+		const text = src.slice(0, length);
+		const took = timeOf(() => parse(lang, text));
+		if (took <= allowed(length)) continue;
+		// Something else of this process may have fallen into that try.
+		if (took > 4 * allowed(length) || timeOf(() => parse(lang, text)) > allowed(length)) return true;
+	}
+	if (proven.size >= 50) proven.clear();
+	proven.add(key);
+	return false;
+}
+
+function timeOf(run: () => unknown): number {
+	const before = process.cpuUsage();
+	run();
+	const { user, system } = process.cpuUsage(before);
+	return (user + system) / 1000;
+}
+
+/** A JavaScript syntax tree, or undefined when the parser can't load or would take too long. */
+export function parseJavaScript(src: string): SgNode | undefined {
+	return tangled("javascript", src) ? undefined : loadParse()?.("javascript", src).root();
 }
 
 /** For tests: reset the memoised engine so a fresh load path can be exercised. */
@@ -96,6 +140,15 @@ export function assessContent(filePath: string, content: string, ctx: AssessCont
 			},
 		];
 	}
+	if (tangled(lang, content))
+		return [
+			{
+				id: "content-analysis-unavailable",
+				text: "pi-guru could not analyze this file's content (it reads as no code the parser knows)",
+				severity: "info",
+				evidence: filePath,
+			},
+		];
 	let root: SgNode;
 	try {
 		root = parse(lang, content).root();
@@ -146,7 +199,7 @@ function isConstructed(node: SgNode | null): boolean {
 	if (kind === "string") {
 		const text = node.text();
 		// f-string / template with interpolation counts as constructed.
-		if (kind === "string" && /\{[^}]*\}/.test(text) && /^[a-zA-Z]*f/i.test(text)) return true;
+		if (kind === "string" && /\{[^{}]*\}/.test(text) && /^[a-zA-Z]*f/i.test(text)) return true;
 		return false;
 	}
 	if (kind === "template_string") return node.text().includes("${");

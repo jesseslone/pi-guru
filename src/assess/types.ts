@@ -28,6 +28,8 @@ export interface Fact {
 	text: string;
 	severity: Severity;
 	evidence: string;
+	/** The script and line it is about, when that is not the typed command itself. */
+	where?: string;
 }
 
 /** The assessor's output for one call: the facts, the highest floor any of them imposes, and coverage. */
@@ -47,4 +49,6 @@ export interface AssessResult {
 export interface AssessContext {
 	cwd: string;
 	home: string;
+	/** The temporary folder (`$TMPDIR`), when known. */
+	tmp?: string;
 }

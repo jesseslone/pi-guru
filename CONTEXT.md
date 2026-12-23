@@ -21,7 +21,7 @@ How much pi-guru asks during this session only: ask (every change call gates), a
 _Avoid_: yolo, bypass, permission mode
 
 **Session allow**:
-A remembered approval that lets later change calls with the same command word, or writes in the same directory, pass the gate for the rest of the session.
+A remembered approval that lets later change calls running the same command (with the same script or subcommand, for tools that run other code), or writes in the same directory, pass the gate for the rest of the session. Never covers a call floored to high.
 _Avoid_: whitelist, always allow, trust
 
 **Explanation**:
@@ -85,6 +85,6 @@ The minimum risk a fact imposes on a verdict. The judge's rating is raised to th
 _Avoid_: override, hard rule, boost
 
 **Unresolved command**:
-A command the assessor could not reduce to literal words, because of substitution, an unlisted wrapper, or a variable in the command position. Being unresolved is itself a fact, and an unresolved command always gates.
+A command the assessor could not reduce to literal words, because of substitution, an unlisted wrapper, or a variable in the command position. Being unresolved is itself a fact. When what would run or change cannot be worked out at all, it also floors the call to high; a plain `echo $(date)` does not.
 _Avoid_: unparseable, unknown command
 

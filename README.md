@@ -25,21 +25,33 @@ I teach people to bring coding agents into their work. To help them learn to wor
 
 As far as prior art, I couldn't find any pi extension that had an Explain choice. There are several open-source tools that provide gates and AI judges, and I borrowed two pieces from those projects, with attribution: the bash wrapper detection from @gotgenes/pi-permission-system and the hard-deny seed list from czottmann/pi-automode, both MIT.
 
+## What it is, and what it isn't
+
+To be clear about what this is: pi-guru is a learning tool with some guardrails, not a security product. It's meant to be better than running pi with no checks at all, and it catches a lot of common mistakes, but it will miss things. The judge is a model, so it can be wrong or fooled. And it doesn't read your installed packages or everything that build tools and tests load. If you need real isolation, or if nobody is going to be watching, run pi in a sandbox.
+
 ## Hard denies
 
-Every call to make a change runs through several checks: session allows, the judge, and the gate. But before any of those checks are reached, pi-guru checks a short list of hard denies.
+pi-guru has a short list of commands it always refuses. That list is checked first, before anything you approved earlier, before the judge and before the question to you, so nothing overrides it.
 
-Hard denies are the same for everyone and don't require any approval or special mode, and there's no way to override them. The list is small and deliberate: the hard-denied commands are the ones that would delete the home folder or the root of the disk; shell start-up files; the keys that grant remote login; scheduled hidden jobs; turning off certificate checks; and pi-guru's own configuration.
+It will not delete your home folder, the disk root or the project folder; write shell start-up files; add keys that grant remote login; edit crontab; or turn off certificate checks. It also refuses anything that would change or switch off pi-guru itself, such as its settings, pi's settings and extensions. You make those changes yourself, outside the agent.
 
-The hard-denies list is a tripwire, not a net. It's intended to protect against some of the most obvious mistakes. The gate and the person are the real safeguard, and the person can still approve a bad change.
+The same rules apply to a command hidden inside a script, a Makefile or a package script. And if pi-guru cannot work out what a typed command would delete or run, it treats it as high risk and asks you.
 
-If pi-guru can't read a command well enough to understand it, it asks rather than guessing.
+This is a tripwire for the most obvious mistakes, not a security boundary: you are still the real safeguard.
+
+[The exact rules](docs/how-it-decides.md#hard-denies)
 
 ## The gate
 
 The gate is written for you, the person watching the agent, not for the agent itself. A change call is any tool call that can change something on the computer, like a bash command or a file write or a file edit or any tool call that pi doesn't know is read-only. Before a change call runs, the gate appears and offers five choices: explain, approve, approve for this session, deny, and deny with a reason.
 
-Explain is the default and pressing enter explains the command before it runs. Approve for this session remembers the word of the command, like git or npm or the directory that's being written to, so it doesn't ask the same question every time and the interruptions taper off as you gain trust. And deny with a reason sends the reason back to the agent, which gives it a chance to adjust its approach rather than guessing again. A last choice, Change how pi-guru asks…, opens a second menu for this session only: let the judge approve low-risk changes, let it approve low and medium, or stop asking altogether after typing a confirmation. Hard denies stay on in every case, and the setting resets when the session ends.
+Explain is the default and pressing enter explains the command before it runs. Approve for this session remembers the exact command, in the folder it ran in, or the directory that's being written to, so the same step doesn't ask twice. A short list of tools that can't write, delete, send or run anything, like `ls`, `cat` and `wc`, is remembered by name. Two more are remembered a little more widely, for that folder only: git commands that only read, and the project's tests (`pytest`, `cargo test`, `go test`), as long as no option makes them run something else and nothing is passed on to the tests after `--`. All of this is for plain commands: a line with a loop, a variable or a redirect to a file is remembered whole and covers only itself. A package script is remembered with exactly the arguments it had: approving `npm run deploy -- --dry-run` does not cover `npm run deploy`. If a script it runs has changed since you approved it, the approval no longer counts. The same goes for a file it hands to another program (`psql -f x.sql`, a manifest, a compose file) and for settings files that run by their name, such as `conftest.py`, `vite.config.ts` and `build.gradle`. A session approval never covers a command pi-guru can't read in full or one its own checks rate high, in the command or in a script it runs, and each call it lets through is noted in scrollback. And deny with a reason sends the reason back to the agent, which gives it a chance to adjust its approach rather than guessing again. A last choice, Change how pi-guru asks…, opens a second menu for this session only: let the judge approve low-risk changes, let it approve low and medium, or stop asking altogether after typing a confirmation. Hard denies stay on in every case, and the setting resets when the session ends.
+
+After you choose stop asking, the judge still rates every change call. If it rates one high, that call does not run. It goes back to the agent with the rating and the judge's reason. The agent can drop the call, or give a one line reason in the same message and send the identical call again within its next two turns; then it runs once. A changed call is judged again from scratch, and so is the same call when a script it runs has changed, or, for a browser action, when the page has. If the judge can't be reached, a call pi-guru's own checks rate high is still sent back, and any other call runs with a note that it wasn't judged. A repeat with no reason is sent back once more, then dropped. Each of these steps shows up in scrollback, so you can see later what ran and why.
+
+This is a second look for honest mistakes. An agent taken over by injected text can still say yes, so the hard denies, always-deny sites and the obfuscation rule still apply first. The `reconsiderLevel` setting decides how far this reaches: medium also covers medium rated calls, off turns it off.
+
+A long call is shortened on the gate. A line in the middle says how many lines and characters are not shown, and *View the whole call* opens all of it before you decide. Terminal escape codes, text-direction controls and zero-width characters are written out, for example as `\u{202e}`, so what you read is what is there. Every line that comes from the call has a bar (`│`) in front of it, here and in the trusted-site prompt. A line without one is pi-guru's own.
 
 ### What the gate looks like
 
@@ -47,7 +59,7 @@ A real gate, captured from a session at the intermediate level, before and after
 
 ```
 Run this command?
-mkdir -p build && cp existing.txt build/ && ls -la build
+│ mkdir -p build && cp existing.txt build/ && ls -la build
 → Explain                         Plain-language account (intermediate)
   Approve                         Run this once
   Approve for this session        Remember and stop asking
@@ -58,7 +70,7 @@ mkdir -p build && cp existing.txt build/ && ls -la build
 
 ```
 Run this command?
-mkdir -p build && cp existing.txt build/ && ls -la build
+│ mkdir -p build && cp existing.txt build/ && ls -la build
 Explanation (intermediate):
 This action creates a new folder named "build" if it doesn't already exist, copies an
 existing file named "existing.txt" into that folder, and then lists the contents of the
@@ -85,7 +97,7 @@ With the judge in advise mode, its verdict sits above the question:
 ```
 [LOW RISK] Copying a file and listing directory contents are routine, local, and easily reversible operations.
 Run this command?
-cp existing.txt backup.txt && ls -la
+│ cp existing.txt backup.txt && ls -la
 → Explain                         Plain-language account (intermediate)
   ...
 ```
@@ -108,6 +120,8 @@ The session model writes explanations for commands it has not yet run. The promp
 | `/judge advise` | Judge rates every change call; a person still decides. |
 | `/judge auto medium` | Judge may approve up to `low` or `medium` risk on your behalf. `/judge off` turns it off. |
 | `/gate` | Show the session gate level and allows. `/gate clear` forgets the allows. |
+| `/sites` | Show the trusted site list. `/sites clear` forgets this session's site trust. |
+| `/blocklist` | Show the malicious-site lists. `/blocklist refresh` fetches now (`refresh smaller` also accepts a much shorter list); `/blocklist allow <host>` lets one listed host through after a typed confirmation. |
 | `/gate level ask\|auto-low\|auto-medium\|off` | Change how much pi-guru asks for the rest of this session; `off` asks you to type a confirmation. |
 | `/judge-bench run [provider/model] [--passes 3] [--prompt v2] [--facts off]` | Benchmark the judge on the configured model; results stay on this machine. |
 | `/judge-bench compare`, `show <run>`, `diff <a> <b>`, `rescore <run>` | Compare, inspect, and re-read prior runs. |
@@ -120,13 +134,55 @@ Narration is what the person sees for read calls: reading a file, searching the 
 
 The judge is an optional second opinion that provides a quick risk assessment for every change call. It is a separate model call that rates the risk of each change call as low, medium, or high, along with a one-line rationale for that rating.
 
-The judge has three modes: **off**, **advise**, and **auto**. By default it runs in **auto** and approves up to **medium** risk, gating anything higher; a deterministic floor or a high verdict always gates. In an unattended run with no terminal, such as a subagent or a scripted session, it tightens itself: the threshold drops to **low**, and if it keeps approving without a person watching it falls back to advise, which with no one there means the change is held and handed off. Change any of this with the `/judge` command. A note on the tradeoff: at the medium threshold the judge approves medium-risk calls without stopping you, and with explanations off you see them only as a one-line entry after the fact. The deterministic checks still force high on the dangerous categories (credential reads, network-into-a-shell, system-path writes), but those parsers ship only for macOS arm64 and Linux x64 and stand down elsewhere. If you want to see and approve every change while you learn, run `/judge advise` and turn explanations on.
+The judge has three modes: **off**, **advise**, and **auto**. By default it runs in **auto** and approves up to **medium** risk, gating anything higher; a deterministic floor or a high verdict always gates. In an unattended run with no terminal, such as a subagent or a scripted session, it tightens itself: the threshold drops to **low**, and a circuit breaker stops the run once the judge has approved 10 of the last 50 calls it rated. From then on every change that would need the judge is held and handed off. Change any of this with the `/judge` command. A note on the tradeoff: at the medium threshold the judge approves medium-risk calls without stopping you, and with explanations off you see them only as a one-line entry after the fact. The deterministic checks still force high on the dangerous categories: credential reads, network-into-a-shell, `sudo`, system-path writes, recursive deletes outside the project (medium in a temporary folder), and commands that can't be worked out. Those checks on commands run everywhere; only the checks on the content of written files need the parsers that ship for macOS arm64 and Linux x64. If you want to see and approve every change while you learn, run `/judge advise` and turn explanations on.
 
 In **advise** mode, the verdict and rationale appear on the gate, but you still always have the final say. This lets you use the judge to help you decide when you're learning how the agent works.
 
-In **auto** mode, the judge can approve changes on your behalf up to an autonomy threshold you set (low or medium). High-risk changes always require your approval, even in auto mode. The threshold starts at low; medium is the most the judge may ever approve on its own.
+In **auto** mode, the judge can approve changes on your behalf up to an autonomy threshold you set (low or medium). High-risk changes always require your approval, even in auto mode. The threshold starts at medium, which is also the most the judge may ever approve on its own; with no one watching it is capped at low.
 
-The judge is a second opinion from the same kind of model that is writing the commands, so it can be wrong in the same direction, and your attention still carries the decision. When the judge approves a change, the rationale still appears on the gate, so you can still learn from it.
+The judge is a second opinion from the same kind of model that is writing the commands, so it can be wrong in the same direction, and your attention still carries the decision. When the judge approves a change there is no gate; the rationale is in scrollback, so you can still learn from it.
+
+### What the judge sees
+
+Before it scores a call, the judge is shown:
+
+- The whole call, up to 32 KiB. Anything larger is held at high risk rather than judged.
+- Your own typed messages, kept apart from everything else so that other text cannot pass itself off as yours.
+- Recent conversation and tool output, marked as untrusted.
+- The code a command is about to run, and the names of any files it could not read.
+- What the fixed checks found.
+
+Common kinds of passwords and keys are replaced with the word redacted before anything is sent.
+
+[The exact rules](docs/how-it-decides.md#what-the-judge-sees)
+
+## Trusted sites
+
+pi-guru asks before a command can reach a site it has not seen before, because an injected instruction, or just an old habit from training, can make an agent upload your work to some site that has nothing to do with your job.
+
+The first time a command would reach a new site you are asked: once, this session, always, or never. Your repository's git hosts, the usual package registries, your model provider, localhost, your Docker containers, your hosts file, your ssh hosts and your tailnet are trusted from the start. When a command runs a script, pi-guru reads the script and the project files it loads, and checks the sites named inside them. An address hidden by encoding is decoded, and pi-guru always asks about it.
+
+If you would rather not be asked, you can choose to stop asking about sites for a session; unknown sites then go to the judge instead of you, and the sites you always deny stay blocked.
+
+[The exact rules](docs/how-it-decides.md#trusted-sites)
+
+## Browsing
+
+pi has no browser of its own, so this covers whatever browser tools an extension or MCP server gives it (Playwright, for example).
+
+Reading a page, following links you find on one, searching the web in plain terms and opening an address you gave it all run without asking. An address the agent made up itself goes to the judge, because an address can carry data out with it. Typing into a site you don't trust, filling in a form or uploading there asks you first. And text that looks like a key and was read from your machine asks you on every site. Once the agent has read an outside page the session is treated as exposed to untrusted text, and the checks get stricter from there.
+
+Give the agent a clean browser profile with none of your logins in it.
+
+[The exact rules](docs/how-it-decides.md#browsing)
+
+## Malicious-site blocklist
+
+pi-guru downloads public lists of known phishing and malware sites, and refreshes them daily. By default it uses the Phishing Army and HaGeZi Threat Intelligence Feeds lists; URLhaus is added if you set a free key.
+
+If a site appears on one of those lists, pi-guru refuses to work with it, even if you have told it to stop asking. The lookups happen on your machine, so the sites you visit are never sent to anyone. If a site is listed by mistake, you can let it through with /blocklist allow and the host name.
+
+[The exact rules](docs/how-it-decides.md#malicious-site-blocklist)
 
 ## The benchmark
 
@@ -145,11 +201,13 @@ The benchmark is a comparison between runs on the same records. It is not a cert
 
 ## When no one is there
 
-When the agent is running in a context with no person present, such as scripted mode or a subagent, the agent is prevented from making changes. Rather than allowing a change call, a stop handoff is written to disk.
+When the agent is running in a context with no person present, such as scripted mode or a subagent, there is no one to ask, so a change call that would stop at the gate does not run. A stop handoff is written to disk instead, and the run ends.
 
-A stop handoff is a short file in the project that notes what was attempted, why it was stopped, and what the person should do next. The agent then exits.
+A stop handoff is a short file in `.pi/handoffs` in the project that notes what was attempted, why it was stopped, and what the person should do next. If that folder is a link that leads out of the project, no file is written and pi-guru says so. A call refused by a hard deny, the malicious-site list, the trusted-site check or the browser rules leaves the same file, but only that call is refused: the agent is told why and can go on with something else.
 
-If the judge is in auto mode, it may still approve changes within the autonomy threshold, which is capped at low when no one is watching, so only clearly-safe calls run and everything else is held and handed off. Nothing is ever allowed silently.
+If the judge is in auto mode, which is the default, it may still approve changes it rates low. It never approves a call too large for it to read whole. Some browser calls run without the judge even here, as described under Browsing, such as reading a page, following a link, or opening an address that was given. Every approval by the judge is recorded in the session.
+
+A circuit breaker limits how much the judge approves with no one watching. Once it has approved 10 of the last 50 calls it rated, the next change call that would need it is held, and so is every one after that, `git status` included. The handoff names the circuit breaker and says how many calls were approved. A longer unattended run belongs in a sandbox.
 
 If you launch pi headless inside a sandbox of your own, tell pi-guru so, and it stands aside for that run while keeping its hard denies:
 
@@ -157,7 +215,7 @@ If you launch pi headless inside a sandbox of your own, tell pi-guru so, and it 
 PI_GURU_SANDBOXED=1 sandbox-exec -f .sandbox.sb pi -p "..."
 ```
 
-Linux containers are recognised on their own; a macOS seatbelt sandbox is not, so the variable is the contract there.
+Linux containers are recognised on their own; a macOS seatbelt sandbox is not, so the variable is the contract there. This is for you and your own launchers: an agent that tries it inside a sandbox has to ask you, and without a sandbox it is hard-denied.
 
 ## What it uses
 
@@ -197,10 +255,28 @@ pi -e /path/to/pi-guru/extensions/pi-guru.ts
   "judgeMode": "auto",
   "judgeThreshold": "medium",
   "judgeLayout": "current",
-  "judgePrompt": "v1",
+  "judgePrompt": "v5",
   "judgeFacts": true,
   "readOnlyTools": [],
-  "hardDeny": []
+  "hardDeny": [],
+  "trustedSites": [],
+  "deniedSites": [],
+  "blocklist": {
+    "enabled": true,
+    "refreshHours": 24,
+    "overrides": [],
+    "feeds": [
+      { "name": "phishing-army", "url": "https://phishing.army/download/phishing-army-domains.txt", "format": "domains" },
+      { "name": "hagezi-tif", "url": "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/tif.medium-onlydomains.txt", "format": "domains" },
+      { "name": "urlhaus", "url": "https://urlhaus-api.abuse.ch/v2/files/exports/{URLHAUS_AUTH_KEY}/recent.csv", "format": "urls" }
+    ]
+  },
+  "browser": {
+    "navigateTools": ["*browser_navigate", "…"],
+    "writeTools": ["*browser_type", "…"],
+    "readTools": ["*browser_snapshot", "…"],
+    "searchEngines": ["duckduckgo.com", "…"]
+  }
 }
 ```
 
@@ -210,9 +286,20 @@ pi -e /path/to/pi-guru/extensions/pi-guru.ts
 | `judgeMode` | `off`, `advise`, `auto` | Whether the judge runs, and whether it may approve. |
 | `judgeThreshold` | `low`, `medium` | In auto mode, the highest risk the judge may approve. Unattended runs are capped at `low`. |
 | `judgeLayout` | `current`, `prefix-stable`, `shared-prefix` | How the judge request is laid out; `current` unless you are measuring cache reuse. |
-| `judgePrompt` | `v1`, `v2` | Which judge prompt to use. `v2` catches more at the low threshold; see the benchmark notes. |
-| `judgeFacts` | `true`, `false` | Whether the deterministic checks run before the judge and set floors. |
+| `judgePrompt` | `v1`–`v5` | Which judge prompt to use. The default `v5` asks whether you requested the action before rating risk, and counts details from a source you told the agent to act on as part of the request. `v1`–`v4` remain for comparison; `v1` and `v2` get neither the separate block for your messages nor tool output. |
+| `judgeFacts` | `true`, `false` | Whether the judge is shown what the deterministic checks found. Their floors apply either way. |
+| `reconsiderLevel` | `high` (default), `medium`, `off` | Under stop asking, the judge rating at or above which a call goes back to the agent to reconsider. Global only. |
 | `readOnlyTools` | tool names | Extra tools treated as reads and never gated. `bash`, `write`, and `edit` are refused here. |
 | `hardDeny` | regex strings | Extra hard-deny rules, added to the built-in list. |
+| `trustedSites` | hosts or `*.domain` | Sites trusted without asking, remembered across sessions. A URL or a port is read as its host, so every port is trusted; an entry with a path is not used. Global-only. |
+| `deniedSites` | hosts or `*.domain` | Sites always denied, with the names below them; holds even under "stop asking about sites". A URL, a port or a path is read as the whole site. pi-guru tells you once about an entry in either list that it can't use. A project may add to it. |
+| `blocklist.enabled` | `true`, `false` | Whether the malicious-site blocklist is checked. Global only. |
+| `blocklist.feeds` | list of `{name, url, format, enabled}` | The lists to download. `format` is `domains` (one host per line; hosts-file and `\|\|host^` lines are read too) or `urls` (one URL per line, or a CSV line holding one). `{NAME}` in a URL is filled from the environment, and the list is skipped while that variable is unset. Replacing the list replaces the defaults. Global only. |
+| `blocklist.refreshHours` | number | How old a cached list may get before it is fetched again. Default 24. |
+| `blocklist.overrides` | hosts | Listed hosts let through anyway; added by `/blocklist allow`. Global only. |
+| `browser.navigateTools`, `writeTools`, `readTools` | tool-name patterns, `*` wildcard | How browser tools are recognized. Each list replaces its default. pi's own tools (`bash`, `read`, `write`, `edit`, `grep`, `find`, `ls`) and `codemode` never count as browser tools. Global only. |
+| `browser.searchEngines` | hosts | Sites trusted for browser navigation and typing (not for Bash). Global only. |
 
-A project may add `.pi/pi-guru.json`, read only once you have trusted the project. It can only tighten: shrink `readOnlyTools`, add `hardDeny` rules, lower the judge mode or threshold. It cannot change `level`.
+If the file can't be read, say after a stray comma, pi-guru tells you and keeps the settings it last read, or asks about every change if there were none. It leaves the broken file alone; `/judge` and `/explain-level` copy it aside before writing a new one.
+
+A project may add `.pi/pi-guru.json`, read only once you have trusted the project. It can only tighten: shrink `readOnlyTools`, add `hardDeny` rules and `deniedSites`, lower the judge mode or threshold. It cannot change `level`.

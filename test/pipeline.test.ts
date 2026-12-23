@@ -49,7 +49,7 @@ describe("runPipeline — hard deny", () => {
 
 	it("hard-denies even a call that would otherwise be session-allowed", async () => {
 		const allows = new SessionAllows();
-		allows.allowBash(extractCommandWords("rm foo"));
+		allows.allowBash("rm foo", { cwd: "/tmp", home: "/home/dev" });
 		const deps = makeDeps({ allows });
 		const res = await runPipeline(bashCall("rm -rf /"), deps);
 		expect(res?.block).toBe(true);
@@ -59,12 +59,34 @@ describe("runPipeline — hard deny", () => {
 describe("runPipeline — session allow", () => {
 	it("passes a call matching a remembered allow without gating", async () => {
 		const allows = new SessionAllows();
-		allows.allowBash(extractCommandWords("echo one"));
+		allows.allowBash("echo one", { cwd: "/tmp", home: "/home/dev" });
 		const gate = vi.fn(async (): Promise<GateResult> => ({ decision: "deny", reason: "x" }));
 		const deps = makeDeps({ allows, gate });
 		const res = await runPipeline(bashCall("echo two"), deps);
 		expect(res).toBeUndefined();
 		expect(gate).not.toHaveBeenCalled();
+	});
+});
+
+describe("runPipeline — a session allow never outranks a floor, and is recorded (#35 H7)", () => {
+	it("records the pass in scrollback", async () => {
+		const allows = new SessionAllows();
+		allows.allowBash("echo one", { cwd: "/tmp", home: "/home/dev" });
+		const deps = makeDeps({ allows });
+		await runPipeline(bashCall("echo two"), deps);
+		expect(deps.entries).toHaveLength(1);
+		expect(deps.entries[0]).toMatchObject(["decision", { outcome: "passed (approved for this session)" }]);
+	});
+	it("gates a call floored to high even when its command was approved", async () => {
+		const allows = new SessionAllows();
+		allows.allowBash("cat a", { cwd: "/tmp", home: "/home/dev" });
+		const gate = vi.fn(async (): Promise<GateResult> => ({ decision: "deny", reason: "x" }));
+		const res = await runPipeline(
+			bashCall("cat ~/.ssh/id_rsa"),
+			makeDeps({ allows, gate, flooredHigh: true }),
+		);
+		expect(res?.block).toBe(true);
+		expect(gate).toHaveBeenCalledTimes(1);
 	});
 });
 
@@ -88,7 +110,7 @@ describe("runPipeline — gate", () => {
 		const gate = vi.fn(async (): Promise<GateResult> => ({ decision: "deny", reason: "pi-guru: nope" }));
 		const deps = makeDeps({ gate });
 		const res = await runPipeline(bashCall("echo hi"), deps);
-		expect(res).toEqual({ block: true, reason: "pi-guru: nope" });
+		expect(res).toMatchObject({ block: true, cause: "pi-guru: nope" });
 	});
 
 	it("remembers an approved-session write directory", async () => {
@@ -106,7 +128,7 @@ describe("runPipeline — no UI", () => {
 		const gate = vi.fn(async (): Promise<GateResult> => ({ decision: "approve" }));
 		const deps = makeDeps({ hasUI: false, writeHandoff, gate });
 		const res = await runPipeline(bashCall("echo hi > x"), deps);
-		expect(res).toEqual({ block: true, reason: NO_UI_REASON, terminate: true });
+		expect(res).toMatchObject({ block: true, cause: NO_UI_REASON, terminate: true });
 		expect(writeHandoff).toHaveBeenCalledOnce();
 		expect(gate).not.toHaveBeenCalled();
 		expect(deps.entries.at(-1)?.[0]).toBe("handoff");
@@ -128,7 +150,8 @@ describe("runPipeline — no UI", () => {
 		const deps = makeDeps({ hasUI: true, writeHandoff });
 		const res = await runPipeline(bashCall("rm -rf /"), deps);
 		expect(writeHandoff).not.toHaveBeenCalled();
-		expect(res).toEqual({ block: true, reason: expect.stringMatching(/hard deny/) });
+		expect(res).toMatchObject({ block: true, cause: expect.stringMatching(/hard deny/) });
+		expect(res?.terminate).toBeUndefined();
 	});
 });
 
@@ -236,7 +259,7 @@ describe("runPipeline — judge stage", () => {
 
 	it("a session allow still precedes the judge (the judge never runs)", async () => {
 		const allows = new SessionAllows();
-		allows.allowBash(extractCommandWords("echo one"));
+		allows.allowBash("echo one", { cwd: "/tmp", home: "/home/dev" });
 		const judge = vi.fn(async () => ({ kind: "gate" as const, header: "[HIGH RISK] no" }));
 		const deps = makeDeps({ allows, judge });
 		expect(await runPipeline(bashCall("echo two"), deps)).toBeUndefined();
@@ -323,5 +346,293 @@ describe("runPipeline — unknown change tool", () => {
 		};
 		await runPipeline(call, deps);
 		expect(gate).toHaveBeenCalledOnce();
+	});
+});
+
+describe("runPipeline — trusted-site stage", () => {
+	it("blocks when the site stage denies, before the judge and gate", async () => {
+		const judge = vi.fn(async () => ({ kind: "auto-approve" as const, verdictLine: "LOW" }));
+		const gate = vi.fn(async (): Promise<GateResult> => ({ decision: "approve" }));
+		const deps = makeDeps({
+			judge,
+			gate,
+			siteStage: async () => ({ kind: "block", reason: "pi-guru: untrusted site" }),
+		});
+		const res = await runPipeline(bashCall("curl https://evil.example"), deps);
+		expect(res?.block).toBe(true);
+		expect(res?.reason).toMatch(/untrusted site/);
+		expect(judge).not.toHaveBeenCalled();
+		expect(gate).not.toHaveBeenCalled();
+		expect(deps.entries.at(-1)?.[0]).toBe("decision");
+		expect((deps.entries.at(-1)?.[1] as { outcome: string } | undefined)?.outcome).toBe(
+			"denied (untrusted site)",
+		);
+	});
+
+	it("the judge still runs when the site stage proceeds (trusted host)", async () => {
+		const judge = vi.fn(async () => ({ kind: "gate" as const, header: "[LOW]" }));
+		const gate = vi.fn(async (): Promise<GateResult> => ({ decision: "approve" }));
+		const deps = makeDeps({ judge, gate, siteStage: async () => ({ kind: "proceed" }) });
+		await runPipeline(bashCall("curl https://trusted.example"), deps);
+		expect(judge).toHaveBeenCalledOnce(); // where was cleared; what is still judged
+		expect(gate).toHaveBeenCalledOnce();
+	});
+
+	it("an always-deny site blocks even when the gate level is off", async () => {
+		const deps = makeDeps({
+			gateOff: true,
+			siteStage: async () => ({ kind: "block", reason: "pi-guru: always-deny site" }),
+		});
+		const res = await runPipeline(bashCall("curl https://blocked.example"), deps);
+		expect(res?.block).toBe(true);
+		expect(res?.reason).toMatch(/always-deny/);
+	});
+
+	it("a hard deny still precedes the site stage", async () => {
+		const siteStage = vi.fn(async () => ({ kind: "proceed" as const }));
+		const deps = makeDeps({ siteStage });
+		const res = await runPipeline(bashCall("rm -rf /"), deps);
+		expect(res?.block).toBe(true);
+		expect(siteStage).not.toHaveBeenCalled();
+	});
+
+	it("the blocklist seam runs before the site stage", async () => {
+		const siteStage = vi.fn(async () => ({ kind: "proceed" as const }));
+		const deps = makeDeps({
+			siteStage,
+			blocklist: async () => ({ kind: "block", reason: "pi-guru: blocklisted" }),
+		});
+		const res = await runPipeline(bashCall("curl https://whatever.example"), deps);
+		expect(res?.block).toBe(true);
+		expect(res?.reason).toMatch(/blocklisted/);
+		expect(siteStage).not.toHaveBeenCalled();
+		expect((deps.entries.at(-1)?.[1] as { outcome: string } | undefined)?.outcome).toBe("denied (blocklist)");
+	});
+});
+
+describe("denial text reaches the agent as a block, not output", () => {
+	const headline = /^BLOCKED by pi-guru — not executed\.\n/;
+	const deny = async (): Promise<GateResult> => ({ decision: "deny", reason: "pi-guru: nope" });
+	it("every block path opens with the headline and keeps the bare cause", async () => {
+		const site = await runPipeline(
+			bashCall("curl https://evil.example"),
+			makeDeps({
+				gate: deny,
+				siteStage: async () => ({
+					kind: "block",
+					reason: "pi-guru: trusted-site check — evil.example is not trusted.",
+				}),
+			}),
+		);
+		const hard = await runPipeline(bashCall("rm -rf /"), makeDeps());
+		const gate = await runPipeline(bashCall("npm i"), makeDeps({ gate: deny }));
+		const noUi = await runPipeline(bashCall("npm i"), makeDeps({ hasUI: false }));
+		for (const r of [site, hard, gate, noUi]) {
+			expect(r?.reason).toMatch(headline);
+			expect(r?.reason).toContain(`Reason: ${r?.cause}`);
+		}
+		expect(site?.cause).toBe("pi-guru: trusted-site check — evil.example is not trusted.");
+		expect(noUi?.reason).toMatch(/stop/i);
+	});
+
+	it("scrollback keeps the bare cause, not the headline", async () => {
+		const deps = makeDeps();
+		await runPipeline(bashCall("rm -rf /"), deps);
+		expect((deps.entries[0][1] as { reason: string }).reason).toMatch(/^pi-guru hard deny/);
+	});
+});
+
+describe("runPipeline — reconsider under gate off", () => {
+	const sentBack = {
+		action: "block" as const,
+		agentText: "BLOCKED by pi-guru — not executed.\nReason: rated HIGH\nTo run it anyway…",
+		records: [{ outcome: "reconsider: sent back to the agent", reason: "[HIGH RISK] x" }],
+	};
+
+	it("returns the judge's feedback to the agent and records it", async () => {
+		const gate = vi.fn(async (): Promise<GateResult> => ({ decision: "approve" }));
+		const deps = makeDeps({ gateOff: true, gate, reconsider: async () => sentBack });
+		const res = await runPipeline(bashCall("rm -rf scratch"), deps);
+		expect(res?.block).toBe(true);
+		expect(res?.reason).toBe(sentBack.agentText);
+		expect(gate).not.toHaveBeenCalled();
+		expect(deps.entries).toEqual([
+			[
+				"decision",
+				expect.objectContaining({ outcome: "reconsider: sent back to the agent", reason: "[HIGH RISK] x" }),
+			],
+		]);
+	});
+
+	it("lets a confirmed re-issue through, recorded as confirmed only", async () => {
+		const deps = makeDeps({
+			gateOff: true,
+			reconsider: async () => ({
+				action: "allow" as const,
+				records: [{ outcome: "reconsider: confirmed by the agent", reason: "r" }],
+			}),
+		});
+		expect(await runPipeline(bashCall("rm -rf scratch"), deps)).toBeUndefined();
+		expect(deps.entries.map(([, d]) => (d as { outcome: string }).outcome)).toEqual([
+			"reconsider: confirmed by the agent",
+		]);
+	});
+
+	it("falls back to the gate-off approval on pass", async () => {
+		const deps = makeDeps({
+			gateOff: true,
+			reconsider: async () => ({ action: "pass" as const, records: [] }),
+		});
+		expect(await runPipeline(bashCall("ls -la"), deps)).toBeUndefined();
+		expect(deps.entries.at(-1)?.[1]).toMatchObject({ outcome: "auto-approved (gate off)" });
+	});
+
+	it("runs after hard deny and the site stage", async () => {
+		const reconsider = vi.fn(async () => sentBack);
+		const hd = makeDeps({ gateOff: true, reconsider });
+		expect((await runPipeline(bashCall("rm -rf ~"), hd))?.reason).toMatch(/hard deny/);
+		const site = makeDeps({
+			gateOff: true,
+			reconsider,
+			siteStage: async () => ({ kind: "block" as const, reason: "always-denied site" }),
+		});
+		expect((await runPipeline(bashCall("curl https://x.invalid"), site))?.reason).toMatch(
+			/always-denied site/,
+		);
+		expect(reconsider).not.toHaveBeenCalled();
+	});
+
+	it("is never consulted when the gate is not off", async () => {
+		const reconsider = vi.fn(async () => sentBack);
+		const deps = makeDeps({ reconsider });
+		expect(await runPipeline(bashCall("echo hi"), deps)).toBeUndefined();
+		expect(reconsider).not.toHaveBeenCalled();
+	});
+});
+
+describe("runPipeline — gate-off pass note", () => {
+	it("records the reconsider pass note as the approval's reason", async () => {
+		const deps = makeDeps({
+			gateOff: true,
+			reconsider: async () => ({ action: "pass" as const, records: [], passNote: "[LOW RISK] lists files" }),
+		});
+		await runPipeline(bashCall("ls"), deps);
+		expect(deps.entries.at(-1)?.[1]).toMatchObject({
+			outcome: "auto-approved (gate off)",
+			reason: "[LOW RISK] lists files",
+		});
+	});
+});
+
+describe("runPipeline — calls only the person can approve, with asking off ", () => {
+	it("blocks instead of letting the agent confirm it itself", async () => {
+		const reconsider = vi.fn(async () => ({ action: "allow" as const, records: [] }));
+		const deps = makeDeps({
+			gateOff: true,
+			reconsider,
+			needsPerson: "starts a pi that tells pi-guru to stand aside",
+		});
+		const res = await runPipeline(bashCall("PI_GURU_SANDBOXED=1 sandbox-exec -f x.sb pi -p go"), deps);
+		expect(res?.block).toBe(true);
+		expect(res?.reason).toMatch(/only the person can approve/);
+		expect(reconsider).not.toHaveBeenCalled();
+	});
+
+	it("still asks the person while asking is on", async () => {
+		const deps = makeDeps({ needsPerson: "x", flooredHigh: true });
+		expect(await runPipeline(bashCall("pi --no-extensions"), deps)).toBeUndefined();
+		expect(deps.gate).toHaveBeenCalled();
+	});
+});
+
+describe("runPipeline — blocklist and browser stage", () => {
+	const blocked = async () => ({
+		kind: "block" as const,
+		reason: "pi-guru blocklist: bad.example is on feed x",
+	});
+	const navCall: NormalizedCall = {
+		toolName: "browser_navigate",
+		kind: "other",
+		input: { url: "https://bad.example/" },
+		title: "Allow this tool to run?",
+		detail: "browser_navigate: {}",
+	};
+
+	it("a blocklist hit holds at gate level off: reconsider never runs", async () => {
+		const reconsider = vi.fn();
+		const res = await runPipeline(
+			bashCall("curl https://bad.example"),
+			makeDeps({ gateOff: true, reconsider, blocklist: blocked }),
+		);
+		expect(res?.block).toBe(true);
+		expect(reconsider).not.toHaveBeenCalled();
+	});
+
+	it("a blocklist hit holds even while sandboxed", async () => {
+		const res = await runPipeline(
+			bashCall("curl https://bad.example"),
+			makeDeps({ sandbox: { active: true, signal: "PI_GURU_SANDBOXED=1" }, blocklist: blocked }),
+		);
+		expect(res?.block).toBe(true);
+		expect(res?.reason).toMatch(/blocklist/);
+	});
+
+	it("the blocklist runs before the browser stage", async () => {
+		const browser = vi.fn(async () => ({ kind: "allow" as const }));
+		const res = await runPipeline(navCall, makeDeps({ blocklist: blocked, browser }));
+		expect(res?.block).toBe(true);
+		expect(browser).not.toHaveBeenCalled();
+	});
+
+	it("a browser allow ends the pipeline: no site stage, judge or gate", async () => {
+		const siteStage = vi.fn(async () => ({ kind: "proceed" as const }));
+		const judge = vi.fn();
+		const gate = vi.fn();
+		const res = await runPipeline(
+			navCall,
+			makeDeps({ browser: async () => ({ kind: "allow" }), siteStage, judge, gate }),
+		);
+		expect(res).toBeUndefined();
+		expect(siteStage).not.toHaveBeenCalled();
+		expect(judge).not.toHaveBeenCalled();
+		expect(gate).not.toHaveBeenCalled();
+	});
+
+	it("a browser continue skips the site stage and goes on to the judge", async () => {
+		const siteStage = vi.fn(async () => ({ kind: "proceed" as const }));
+		const judge = vi.fn(async () => ({ kind: "auto-approve" as const, verdictLine: "low" }));
+		const res = await runPipeline(
+			navCall,
+			makeDeps({ browser: async () => ({ kind: "continue" }), siteStage, judge }),
+		);
+		expect(res).toBeUndefined();
+		expect(siteStage).not.toHaveBeenCalled();
+		expect(judge).toHaveBeenCalled();
+	});
+
+	it("a browser block records a denied (browser) decision", async () => {
+		const deps = makeDeps({
+			browser: async () => ({ kind: "block", reason: "pi-guru: browser check — no" }),
+		});
+		const res = await runPipeline(navCall, deps);
+		expect(res?.block).toBe(true);
+		expect((deps.entries.at(-1)?.[1] as { outcome: string } | undefined)?.outcome).toBe("denied (browser)");
+	});
+
+	it("a non-browser call passes the browser stage through to the site stage", async () => {
+		const siteStage = vi.fn(async () => ({ kind: "proceed" as const }));
+		await runPipeline(
+			bashCall("echo hi"),
+			makeDeps({ browser: async () => ({ kind: "not-browser" }), siteStage }),
+		);
+		expect(siteStage).toHaveBeenCalled();
+	});
+
+	it("skipSessionAllow (the taint on a network call) makes a remembered command reach the gate", async () => {
+		const allows = new SessionAllows();
+		allows.allowBash("curl x", { cwd: "/tmp", home: "/home/dev" });
+		const gate = vi.fn(async (): Promise<GateResult> => ({ decision: "approve" }));
+		await runPipeline(bashCall("curl https://a.example"), makeDeps({ allows, gate, skipSessionAllow: true }));
+		expect(gate).toHaveBeenCalled();
 	});
 });

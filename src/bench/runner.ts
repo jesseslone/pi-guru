@@ -15,7 +15,7 @@
  */
 
 import type { JudgeLayout, LayoutContext } from "../judge.ts";
-import type { JudgePromptVersion } from "../judge-prompt.ts";
+import { DEFAULT_JUDGE_PROMPT_VERSION, type JudgePromptVersion } from "../judge-prompt.ts";
 import type { ExplanationLevel } from "../levels.ts";
 import type { Completer, Usage } from "../model.ts";
 import { entriesToMessages, type SessionEntryLike } from "../transcript.ts";
@@ -145,7 +145,7 @@ export class BenchRunner {
 		this.timeoutMs = opts.perCallTimeoutMs ?? DEFAULT_TIMEOUT_MS;
 		this.passes = Math.max(1, opts.meta.passes);
 		this.layout = opts.layout ?? "current";
-		this.promptVersion = opts.promptVersion ?? "v1";
+		this.promptVersion = opts.promptVersion ?? DEFAULT_JUDGE_PROMPT_VERSION;
 		this.facts = opts.meta.facts ?? false;
 	}
 

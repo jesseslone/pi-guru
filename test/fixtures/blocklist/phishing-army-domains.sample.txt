@@ -1,0 +1,29 @@
+#
+# Title: Phishing Army | Community phishing domain blocklist
+# Aggregated from independent phishing intelligence sources.
+# Sources: PhishTank, OpenPhish, CERT.PL, Phishunt, urlscan.io, PhishStats,
+# StalkPhish, URLAbuse and AntiPhish.org.
+#
+# Expires: 4 hours
+# Generated: 2026-12-23T05:00:32Z
+# Entries: 148911
+# Format: domains; version=1
+# Harmless filtering test: amiprotected.it, www.amiprotected.it
+# These test domains are intentionally included; they are not phishing reports.
+#
+# Policy: balanced protection with a focus on low false positives.
+# Shared hosting and dynamic DNS platforms are not blocked wholesale.
+#
+37422.eu.cc
+37597694603.cfd
+377299.eu.cc
+37be4d7f4c7b5e.s3.ap-northeast-1.amazonaws.com
+37e0f1a2b3c49ab.art-lines.nl
+37f67f455c.nxcli.io
+37gjfdfjgodfjoigfdjiog.site
+37to.com
+37wl3m.id-process.info
+38.n4uozw.cfd
+380a11.earthgreen.com.co
+amiprotected.it
+www.amiprotected.it

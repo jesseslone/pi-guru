@@ -10,10 +10,11 @@
  */
 
 import { fenceUntrusted } from "./fence.ts";
+import { judgeView } from "./judge-view.ts";
 import { deeper, EXPLAIN_PROMPTS, type SpokenLevel } from "./levels.ts";
 import { type Completer, completionText, type Usage, userMessage } from "./model.ts";
 
-/** What the gate shows the person about the pending call — its title and detail. */
+/** The pending call: its title and the whole call (`wholeCall`). */
 export interface ExplainSubject {
 	title: string;
 	detail: string;
@@ -44,10 +45,15 @@ export interface ExplainerDeps {
 
 /** Build the user message handed to the model alongside the level's system prompt. */
 export function buildExplainMessages(subject: ExplainSubject, transcript: string, factsBlock?: string) {
+	// The same bound as the judge's: the whole call, or its two ends and a plain statement of the size.
+	const { text: detail, tooLarge } = judgeView(subject.detail);
+	const intro = "Explain the pending action described below to the person supervising the assistant.";
 	const fenced = fenceUntrusted(
-		"Explain the pending action described below to the person supervising the assistant.",
+		tooLarge
+			? `${intro}\nIt is too large to show whole (${tooLarge}): only its start and end are below. Tell the person that you have not seen the middle.`
+			: intro,
 		[
-			{ label: "pending action", content: `${subject.title}\n${subject.detail}` },
+			{ label: "pending action", content: `${subject.title}\n${detail}` },
 			{ label: "conversation so far", content: transcript || "(no conversation yet)" },
 		],
 	);

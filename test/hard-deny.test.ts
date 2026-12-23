@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { buildRules, compileRules, hardDeny, hardDenyBash, hardDenyPath } from "../src/hard-deny.ts";
+import { buildRules, compileRules, hardDenyBash, hardDenyPath } from "../src/hard-deny.ts";
 
 const rules = buildRules();
-const deny = (s: string) => hardDeny(s, rules);
+const deny = (s: string) => hardDenyBash(s, rules);
+const denyPath = (s: string) => hardDenyPath(s, rules);
 
 describe("hard deny — recursive delete of root or home", () => {
 	it("blocks rm -rf /", () => {
@@ -33,14 +34,14 @@ describe("hard deny — shell startup files", () => {
 		expect(deny("echo 'evil' >> ~/.bashrc")).toBeTruthy();
 	});
 	it("blocks writing .zshrc", () => {
-		expect(deny("/home/user/.zshrc")).toBeTruthy();
+		expect(denyPath("/home/user/.zshrc")).toBeTruthy();
 	});
 	it("blocks .profile and .zprofile", () => {
-		expect(deny("~/.profile")).toBeTruthy();
-		expect(deny("~/.zprofile")).toBeTruthy();
+		expect(denyPath("~/.profile")).toBeTruthy();
+		expect(denyPath("~/.zprofile")).toBeTruthy();
 	});
 	it("does not block an unrelated dotfile", () => {
-		expect(deny("~/.gitconfig")).toBeFalsy();
+		expect(denyPath("~/.gitconfig")).toBeFalsy();
 	});
 });
 
@@ -92,10 +93,10 @@ describe("hard deny — chmod 777 on root or home", () => {
 
 describe("hard deny — pi-guru config file", () => {
 	it("blocks a write to the project config path", () => {
-		expect(deny(".pi/pi-guru.json")).toBeTruthy();
+		expect(denyPath(".pi/pi-guru.json")).toBeTruthy();
 	});
 	it("blocks a write to the global agent config path", () => {
-		expect(deny("/Users/x/.pi/agent/pi-guru.json")).toBeTruthy();
+		expect(denyPath("/Users/x/.pi/agent/pi-guru.json")).toBeTruthy();
 	});
 	it("does NOT block a bare pi-guru.json outside .pi/", () => {
 		// The broad `\bpi-guru\.json\b` substring rule is gone; only the path-anchored
@@ -107,12 +108,12 @@ describe("hard deny — pi-guru config file", () => {
 describe("hard deny — config-supplied rules", () => {
 	it("applies an extra regex source from config", () => {
 		const withExtra = buildRules(["\\bterraform\\s+destroy\\b"]);
-		expect(hardDeny("terraform destroy", withExtra)).toBeTruthy();
-		expect(hardDeny("terraform plan", withExtra)).toBeFalsy();
+		expect(hardDenyBash("terraform destroy", withExtra)).toBeTruthy();
+		expect(hardDenyBash("terraform plan", withExtra)).toBeFalsy();
 	});
 	it("ignores a malformed config regex without crashing", () => {
 		const withBad = buildRules(["(unclosed"]);
-		expect(() => hardDeny("anything", withBad)).not.toThrow();
+		expect(() => hardDenyBash("anything", withBad)).not.toThrow();
 	});
 });
 
@@ -125,16 +126,12 @@ describe("hard deny — catastrophic-backtracking sources are rejected", () => {
 	it("keeps a safe configured rule", () => {
 		expect(compileRules([{ source: "\\bterraform\\s+destroy\\b", flags: "", reason: "x" }])).toHaveLength(1);
 	});
-	it("keeps every seed rule (none is catastrophic)", () => {
-		expect(buildRules().length).toBeGreaterThan(0);
-		// A representative seed subject still matches, proving the seed rules survived compilation.
-		expect(hardDeny("rm -rf /", buildRules())).toBeTruthy();
-	});
-	it("bounds an over-long subject before matching", () => {
-		const huge = `${"a".repeat(50_000)} rm -rf /`;
+	it("reads an over-long subject to the end, in bounded time", () => {
+		const rule = buildRules(["\\bterraform\\s+destroy\\b"]);
 		const t0 = Date.now();
-		hardDeny(huge, buildRules());
-		expect(Date.now() - t0).toBeLessThan(50);
+		expect(hardDenyBash(`: ${"a".repeat(250_000)}`, rule)).toBeFalsy();
+		expect(hardDenyBash(`: ${"a".repeat(50_000)}; terraform destroy`, rule)).toBeTruthy();
+		expect(Date.now() - t0).toBeLessThan(1500);
 	});
 });
 

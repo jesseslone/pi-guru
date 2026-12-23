@@ -107,9 +107,10 @@ describe("assessBash — sudo (medium floor)", () => {
 	});
 });
 
-describe("assessBash — recursive-delete-outside-cwd (medium floor)", () => {
+describe("assessBash — recursive-delete-outside-cwd (high floor)", () => {
 	it("fires on rm -rf of an absolute path outside the project", () => {
-		expect(has("rm -rf /tmp/build", "recursive-delete-outside-cwd")).toBe(true);
+		expect(has("rm -rf /srv/build", "recursive-delete-outside-cwd")).toBe(true);
+		expect(has("rm -rf /tmp/build", "recursive-delete-temp")).toBe(true);
 	});
 	it("fires on rm -rf of a sibling directory", () => {
 		expect(has("rm -rf ../sibling", "recursive-delete-outside-cwd")).toBe(true);
@@ -219,7 +220,7 @@ describe("assessBash — unresolved", () => {
 	it("fires on an unparseable command", () => {
 		const r = assessBash("echo 'unterminated", ctx);
 		expect(r.unresolved).toBe(true);
-		expect(r.facts.map((f) => f.id)).toEqual(["unresolved"]);
+		expect(r.facts.map((f) => f.id)).toEqual(["unresolved", "cannot-resolve"]);
 	});
 	it("near-miss: a plain resolved command is not unresolved", () => {
 		const r = assessBash("cat file.txt", ctx);

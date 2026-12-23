@@ -1,29 +1,34 @@
 /**
- * Session allow store: remembered approvals that let later change calls with the same
- * bash command word — or write/edit in the same directory — pass the gate for the rest
- * of the session (CONTEXT.md). In-memory only; nothing is persisted.
+ * Session allow store: remembered approvals that let later change calls running the same command —
+ * or write/edit in the same directory — pass the gate for the rest of the session (CONTEXT.md).
+ * `shell/approval.ts` decides what "the same command" means. In-memory only; nothing is persisted.
  */
 
 import { realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import type { CommandWords } from "./classify.ts";
+import { approvalKeys } from "./shell/approval.ts";
+import type { ShellContext } from "./shell/walk.ts";
 
 export class SessionAllows {
-	/** Allowed bash command words (e.g. `git`, `npm`). */
-	private readonly bashWords = new Set<string>();
+	/**
+	 * Allowed bash commands, as approval keys (`git`, `npm run build`, `bash /p/t.sh`), each with the
+	 * files it ran when it was approved, as `path:hash`. An edited script is new code nobody approved.
+	 */
+	private readonly commands = new Map<string, Set<string>>();
 	/** Allowed write/edit directories, symlink-resolved absolute paths. */
 	private readonly dirs = new Set<string>();
 
 	/**
-	 * Remember an approved bash call — but only when it resolved to a *single* command word.
-	 * A compound the person approved (e.g. `git status && rm -rf build`) resolves to several
-	 * words; smearing all of them into the set would grant a later bare `rm`,
-	 * so a multi-word approval is remembered as nothing and simply re-gates next time. An
-	 * unresolved call (substitution / non-allowlisted wrapper) is never remembered either.
+	 * Remember an approved bash call, but only when it could be read in full and comes to a *single*
+	 * command. A compound (`git status && rm -rf build`) is remembered as nothing, so approving it
+	 * never grants a later bare `rm`.
 	 */
-	allowBash(words: CommandWords): void {
-		if (!words.resolved || words.words.length !== 1) return;
-		this.bashWords.add(words.words[0]);
+	allowBash(command: string, ctx: ShellContext, files: readonly string[] = []): void {
+		const keys = approvalKeys(command, ctx);
+		if (keys?.length !== 1) return;
+		const known = this.commands.get(keys[0]) ?? new Set();
+		for (const f of files) known.add(f);
+		this.commands.set(keys[0], known);
 	}
 
 	/** Remember the directory of an approved write/edit call. */
@@ -32,13 +37,18 @@ export class SessionAllows {
 	}
 
 	/**
-	 * A bash call matches when it resolved cleanly, names at least one command word, and
-	 * every one of its command words is already allowed (so `git status && git push`
-	 * passes once `git` is allowed).
+	 * A bash call matches when it can be read in full, every command in it is already allowed, and every
+	 * file it runs is as it was when one of those commands was approved.
 	 */
-	matchesBash(words: CommandWords): boolean {
-		if (!words.resolved || words.words.length === 0) return false;
-		return words.words.every((w) => this.bashWords.has(w));
+	matchesBash(command: string, ctx: ShellContext, files: readonly string[] = []): boolean {
+		if (this.commands.size === 0) return false;
+		const keys = approvalKeys(command, ctx);
+		if (keys === undefined || keys.length === 0) return false;
+		const approved = keys.map((k) => this.commands.get(k));
+		return (
+			approved.every((known) => known !== undefined) &&
+			files.every((f) => approved.some((known) => known?.has(f)))
+		);
 	}
 
 	/** A write/edit call matches when its resolved directory is exactly an allowed one. */
@@ -49,17 +59,17 @@ export class SessionAllows {
 	/** Human-readable snapshot for the `/gate` command. */
 	list(): { commands: string[]; directories: string[] } {
 		return {
-			commands: [...this.bashWords].sort(),
+			commands: [...this.commands.keys()].sort(),
 			directories: [...this.dirs].sort(),
 		};
 	}
 
 	isEmpty(): boolean {
-		return this.bashWords.size === 0 && this.dirs.size === 0;
+		return this.commands.size === 0 && this.dirs.size === 0;
 	}
 
 	clear(): void {
-		this.bashWords.clear();
+		this.commands.clear();
 		this.dirs.clear();
 	}
 }

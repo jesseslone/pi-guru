@@ -8,6 +8,9 @@
  * exactly as summarize.ts does.
  */
 
+import { type PreviewLimits, previewText } from "./preview.ts";
+import { redactSecrets } from "./redact.ts";
+
 /** A content block inside a message entry (text, or a tool call). */
 interface ContentBlock {
 	type?: string;
@@ -38,6 +41,17 @@ export function extractTextParts(content: unknown): string[] {
 	return parts;
 }
 
+/**
+ * How much of one earlier call's arguments is kept, from each end. A call being decided is
+ * shown whole in its own block; this is what came before it, and one large file must not crowd that out.
+ */
+const PAST_CALL_LIMITS: PreviewLimits = {
+	headLines: Number.MAX_SAFE_INTEGER,
+	tailLines: Number.MAX_SAFE_INTEGER,
+	headChars: 4000,
+	tailChars: 2000,
+};
+
 /** Render the tool-call blocks of an assistant message as one line each. */
 export function extractToolCallLines(content: unknown): string[] {
 	if (!Array.isArray(content)) return [];
@@ -46,7 +60,11 @@ export function extractToolCallLines(content: unknown): string[] {
 		if (!part || typeof part !== "object") continue;
 		const block = part as ContentBlock;
 		if (block.type !== "toolCall" || typeof block.name !== "string") continue;
-		lines.push(`Tool ${block.name} was called with args ${JSON.stringify(block.arguments ?? {})}`);
+		const args = JSON.stringify(block.arguments ?? {});
+		const fits = args.length <= PAST_CALL_LIMITS.headChars + PAST_CALL_LIMITS.tailChars;
+		// Redaction comes before the cut, so no half secret is kept.
+		const shown = fits ? args : previewText(redactSecrets(args), PAST_CALL_LIMITS).text;
+		lines.push(`Tool ${block.name} was called with args ${shown}`);
 	}
 	return lines;
 }
@@ -111,4 +129,19 @@ export function buildConversationText(entries: SessionEntryLike[]): string {
 		if (lines.length > 0) sections.push(lines.join("\n"));
 	}
 	return sections.join("\n\n");
+}
+
+/**
+ * Only what the person typed: the text of user-role message entries, numbered `[1] …`, for the
+ * provenance judge prompts v3/v4 (the design notes Part 2). Assistant text and tool results are left out,
+ * so content that forges a `User:` line cannot appear here.
+ */
+export function buildPersonMessages(entries: SessionEntryLike[]): string {
+	const out: string[] = [];
+	for (const entry of entries) {
+		if (entry.type !== "message" || entry.message?.role !== "user") continue;
+		const text = extractTextParts(entry.message.content).join("\n").trim();
+		if (text) out.push(`[${out.length + 1}] ${text}`);
+	}
+	return out.join("\n");
 }

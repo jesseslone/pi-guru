@@ -25,10 +25,13 @@ const FORBIDDEN = [
 
 const PATTERN = new RegExp(FORBIDDEN.join("|"), "i");
 
+const SKIP_DIRS = new Set(["node_modules", ".venv", "__pycache__", ".pytest_cache"]);
+
 function walk(dir: string): string[] {
 	const out: string[] = [];
 	for (const entry of readdirSync(dir, { withFileTypes: true })) {
-		if (entry.name === "node_modules") continue;
+		// Installed dependencies and caches (all gitignored) are not the tree we ship.
+		if (SKIP_DIRS.has(entry.name)) continue;
 		const full = join(dir, entry.name);
 		if (entry.isDirectory()) out.push(...walk(full));
 		else if (entry.isFile()) out.push(full);

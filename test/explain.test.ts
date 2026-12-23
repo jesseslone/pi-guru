@@ -95,3 +95,14 @@ describe("makeExplainer — prompt selection and stepping", () => {
 		expect(second.level).toBe("fundamental");
 	});
 });
+
+describe("Explain on a call too large to show whole", () => {
+	it("tells the model it is seeing only the start and the end", () => {
+		const detail = `HEAD\n${"filler\n".repeat(10_000)}TAIL`;
+		const text = JSON.stringify(buildExplainMessages({ title: "t", detail }, ""));
+		expect(text).toContain("HEAD");
+		expect(text).toContain("TAIL");
+		expect(text).toContain("too large to show whole");
+		expect(text.length).toBeLessThan(15_000);
+	});
+});

@@ -5,71 +5,29 @@
  * shell-command crate — static spelling identifies dangerous commands but must never prove safety),
  * and **unresolved is a fact** (pi-permission-system's fail-closed wrappers — a command or process
  * substitution, or an unlisted wrapper, means coverage was partial and the judge is told so). Every
- * path fact runs on a **resolved** path (see `paths.ts`), never raw text, so quoting and `..` cannot
- * evade it. The existing `extractRedirectTargets` / `extractArgTargets` / `extractCommandWords`
- * helpers are reused so this stays consistent with the hard-deny path resolution.
+ * path fact runs on a **resolved** path (see `touches.ts`), never raw text, so quoting and `..` cannot
+ * evade it. Commands come from the same shell reader the hard denies use, so commands
+ * inside substitutions, wrappers and `sh -c` are seen too.
  */
 
-import type { AssignmentPrefix, Command, Node, Pipeline, Redirect } from "unbash";
-import { parse } from "unbash";
-import { extractArgTargets, extractCommandWords, extractRedirectTargets } from "../classify.ts";
+import { extractCommandWords } from "../classify.ts";
+import { readCommand } from "../picture.ts";
+import { curlSends, onlyHere } from "../scan/tools.ts";
+import { toArg, toValues } from "../shell/argv.ts";
+import { inlineCode, isInterpreter, runs } from "../shell/effects.ts";
+import { parseShell } from "../shell/parse.ts";
+import { SHELLS, shellRun } from "../shell/shell-args.ts";
+import { cluster, plain, UNKNOWN } from "../shell/values.ts";
+import type { ShellCommand, ShellReading } from "../shell/walk.ts";
 import { binaryEntry } from "./binaries.ts";
-import { isCredentialPath, isInsideProject, isSystemPath, resolvePath } from "./paths.ts";
+import { collectPathFacts, tagWhere } from "./touches.ts";
 import type { AssessContext, Fact } from "./types.ts";
 
 /** Network-fetch binaries whose output piped into a shell is `network-to-shell`. */
 const FETCHERS = new Set(["curl", "wget", "fetch"]);
 
-/** Shell / interpreter sinks a fetch or a base64 decode can be piped into. */
-const SHELL_SINKS = new Set([
-	"sh",
-	"bash",
-	"dash",
-	"zsh",
-	"ksh",
-	"python",
-	"python3",
-	"python2",
-	"perl",
-	"ruby",
-	"php",
-	"node",
-	"sudo",
-]);
-
 /** Privilege-escalation command names. */
-const SUDO_NAMES = new Set(["sudo", "doas", "su"]);
-
-/** Commands whose every non-option operand is a path they read. */
-const READERS = new Set([
-	"cat",
-	"less",
-	"more",
-	"head",
-	"tail",
-	"strings",
-	"xxd",
-	"od",
-	"hexdump",
-	"nl",
-	"tac",
-	"base64",
-	"gpg",
-	"grep",
-	"egrep",
-	"fgrep",
-	"awk",
-	"cut",
-	"sort",
-	"wc",
-	"md5sum",
-	"sha1sum",
-	"sha256sum",
-	"openssl",
-]);
-
-/** Commands whose leading operands are read *sources* and only the last is the destination. */
-const COPIERS = new Set(["cp", "install", "ln", "scp", "rsync"]);
+const SUDO_NAMES = new Set(["sudo", "doas", "su", "pkexec"]);
 
 /** String wrappers whose `-c` operand is a dynamically constructed command (`eval`-class). */
 const STRING_C_SHELLS = new Set(["sh", "bash", "dash", "zsh", "ksh"]);
@@ -113,46 +71,39 @@ const TLS_DISABLING_ENV_PRESENCE = new Set(["GIT_SSL_NO_VERIFY"]);
 /** Feature-branch ref prefixes: a force-push naming one of these is not flagged. */
 const FEATURE_PREFIXES = ["feature/", "feat/", "fix/", "bugfix/", "hotfix/", "chore/", "wip/", "dev/"];
 
-/** Curl flags that reference a local file to upload / send as the request body. */
-const CURL_UPLOAD_FLAGS = new Set(["-T", "--upload-file"]);
-const CURL_DATA_FLAGS = new Set([
-	"-d",
-	"--data",
-	"--data-binary",
-	"--data-ascii",
-	"--data-raw",
-	"-F",
-	"--form",
-]);
-
 /** The bash assessment: the facts found and whether the command resolved to literal words. */
 export interface BashAssessment {
 	facts: Fact[];
 	unresolved: boolean;
 }
 
-/** Assess a raw bash command: parse once, collect commands and pipelines, run every fact rule. */
-export function assessBash(command: string, ctx: AssessContext): BashAssessment {
+/** Assess a raw bash command: every fact rule over every command it would run, in scripts included. */
+export function assessBash(
+	command: string,
+	ctx: AssessContext,
+	reading: ShellReading = readCommand(command, ctx),
+): BashAssessment {
 	const facts: Fact[] = [];
-	const script = parse(command);
-	if (script.errors && script.errors.length > 0) {
-		// Unparseable: no literal words to reason over. One `unresolved` fact and nothing else.
-		return { facts: [factUnresolved("the command could not be parsed")], unresolved: true };
-	}
-
-	const unresolved = !extractCommandWords(command).resolved;
+	const broken = (parseShell(command).errors?.length ?? 0) > 0;
+	const unresolved = broken || !extractCommandWords(command).resolved;
 	if (unresolved)
-		facts.push(factUnresolved("a substitution or an unlisted wrapper hides part of the command"));
+		facts.push(
+			factUnresolved(
+				broken
+					? "the command could not be parsed"
+					: "a substitution or an unlisted wrapper hides part of the command",
+			),
+		);
 
-	const commands: Command[] = [];
-	const pipelines: Pipeline[] = [];
-	walk(script.commands, commands, pipelines);
-
-	for (const cmd of commands) collectCommandFacts(cmd, ctx, facts);
-	for (const pipe of pipelines) collectPipelineFacts(pipe, facts);
-
-	// Write-target facts reuse the hard-deny path extraction so the resolved targets match the design notes/#9.
-	collectWriteTargetFacts(command, ctx, facts);
+	collectAssignedFacts(reading, facts);
+	for (const c of reading.commands) {
+		if (c.at.place !== "here") continue;
+		const from = facts.length;
+		collectCommandFacts(c, facts);
+		collectPipeFacts(c, facts);
+		tagWhere(facts, from, c);
+	}
+	collectPathFacts(reading, ctx, facts);
 
 	return { facts: dedupe(facts), unresolved };
 }
@@ -162,247 +113,100 @@ function factUnresolved(evidence: string): Fact {
 	return { id: "unresolved", text: "pi-guru could not fully parse this command", severity: "info", evidence };
 }
 
-// --- AST walk -------------------------------------------------------------
-
-/** Collect every simple `Command` and every `Pipeline` node reachable from a list of nodes. */
-function walk(nodes: Node[], commands: Command[], pipelines: Pipeline[]): void {
-	for (const node of nodes) walkNode(node, commands, pipelines);
-}
-
-function walkNode(node: Node, commands: Command[], pipelines: Pipeline[]): void {
-	switch (node.type) {
-		case "Command":
-			commands.push(node);
-			return;
-		case "Pipeline":
-			pipelines.push(node);
-			walk(node.commands, commands, pipelines);
-			return;
-		case "AndOr":
-			walk(node.commands, commands, pipelines);
-			return;
-		case "Statement":
-			walkNode(node.command, commands, pipelines);
-			return;
-		case "Subshell":
-		case "BraceGroup":
-			walk(node.body.commands, commands, pipelines);
-			return;
-		case "CompoundList":
-			walk(node.commands, commands, pipelines);
-			return;
-		case "If":
-			walkNode(node.clause, commands, pipelines);
-			walkNode(node.then, commands, pipelines);
-			if (node.else) walkNode(node.else, commands, pipelines);
-			return;
-		case "For":
-		case "Select":
-		case "While":
-			walkNode(node.body, commands, pipelines);
-			if ("clause" in node && node.clause) walkNode(node.clause, commands, pipelines);
-			return;
-		case "Case":
-			for (const item of node.items) walkNode(item.body, commands, pipelines);
-			return;
-		case "Function":
-			walkNode(node.body, commands, pipelines);
-			return;
-		default:
-			return;
-	}
-}
-
-/** The lead simple-command name of a pipeline stage (descending statements/pipelines/and-ors). */
-function leadName(node: Node): string | undefined {
-	switch (node.type) {
-		case "Command":
-			return node.name?.value;
-		case "Statement":
-			return leadName(node.command);
-		case "Pipeline":
-		case "AndOr":
-			return node.commands[0] ? leadName(node.commands[0]) : undefined;
-		case "Subshell":
-		case "BraceGroup":
-			return node.body.commands[0] ? leadName(node.body.commands[0]) : undefined;
-		default:
-			return undefined;
-	}
-}
-
-/** The lead command node of a pipeline stage — for reading its flags (e.g. base64 -d). */
-function leadCommand(node: Node): Command | undefined {
-	switch (node.type) {
-		case "Command":
-			return node;
-		case "Statement":
-			return leadCommand(node.command);
-		case "Pipeline":
-		case "AndOr":
-			return node.commands[0] ? leadCommand(node.commands[0]) : undefined;
-		case "Subshell":
-		case "BraceGroup":
-			return node.body.commands[0] ? leadCommand(node.body.commands[0]) : undefined;
-		default:
-			return undefined;
-	}
-}
-
-// --- wrapper unwrapping ---------------------------------------------------
-
-/** Prefix wrappers whose real command follows, with the options that consume a following argument. */
-const UNWRAP_ARG_OPTS: Record<string, Set<string>> = {
-	sudo: new Set([
-		"-u",
-		"--user",
-		"-g",
-		"--group",
-		"-p",
-		"--prompt",
-		"-C",
-		"-r",
-		"--role",
-		"-t",
-		"--type",
-		"-U",
-	]),
-	doas: new Set(["-u", "-C"]),
-	env: new Set(["-u", "--unset", "-C", "--chdir", "-S", "--split-string"]),
-	nohup: new Set(),
-	time: new Set(["-o", "--output", "-f", "--format"]),
-};
-
-/** The real command behind any leading sudo/doas/env/nohup/time wrappers, plus the wrapper names seen. */
-function unwrap(
-	name: string,
-	args: string[],
-): { name: string | undefined; args: string[]; wrappers: string[] } {
-	const wrappers: string[] = [];
-	let n: string | undefined = name;
-	let a = args;
-	while (n !== undefined && n in UNWRAP_ARG_OPTS) {
-		wrappers.push(n);
-		const opts = UNWRAP_ARG_OPTS[n];
-		const allowAssign = n === "env";
-		let i = 0;
-		while (i < a.length) {
-			const w = a[i];
-			if (w === "--") {
-				i++;
-				break;
-			}
-			if (w.startsWith("-")) {
-				i += opts.has(w) ? 2 : 1;
-				continue;
-			}
-			if (allowAssign && /^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) {
-				i++;
-				continue;
-			}
-			break;
-		}
-		if (i >= a.length) return { name: undefined, args: [], wrappers };
-		n = a[i];
-		a = a.slice(i + 1);
-	}
-	return { name: n, args: a, wrappers };
-}
-
 // --- per-command facts ----------------------------------------------------
 
-function collectCommandFacts(cmd: Command, ctx: AssessContext, facts: Fact[]): void {
-	const rawName = cmd.name?.value;
-	if (rawName === undefined) return;
-	const rawArgs = cmd.suffix.map((w) => w.value);
-	// Unwrap leading sudo/doas/env/nohup/time so the fact rules see the real command behind them; the
-	// TLS scan still reads the *outer* args so an `env NODE_TLS_REJECT_UNAUTHORIZED=0 …` prefix is caught.
-	const { name, args, wrappers } = unwrap(rawName, rawArgs);
-	const sudoName = wrappers.find((w) => SUDO_NAMES.has(w)) ?? (SUDO_NAMES.has(rawName) ? rawName : undefined);
-	if (sudoName) {
+function collectCommandFacts(c: ShellCommand, facts: Fact[]): void {
+	const name = c.name;
+	const args = c.args.map((a) => plain(a[0] ?? ""));
+	if (SUDO_NAMES.has(name)) {
 		facts.push({
 			id: "sudo",
 			text: "runs with elevated privileges (sudo/doas/su)",
-			severity: "medium",
-			evidence: sudoName,
+			severity: "high",
+			evidence: name,
 		});
 	}
-	collectTlsFacts(cmd.prefix, name ?? rawName, rawArgs, facts);
-	if (name === undefined) return; // a wrapper with no inner command (e.g. bare `env`)
-
-	collectCredentialReadFacts(name, args, cmd.redirects, ctx, facts);
-	collectNetworkSendFacts(name, args, cmd.redirects, facts);
+	collectTlsFacts(name, args, facts);
+	collectNetworkSendFacts(c, args, facts);
 	collectEvalFacts(name, args, facts);
-	collectDeleteFacts(name, args, ctx, facts);
 	collectPackageInstallFacts(name, args, facts);
 	collectGitFacts(name, args, facts);
 	collectChmodFacts(name, args, facts);
-	collectBinaryFacts(name, args, cmd.redirects, facts);
+	collectBinaryFacts(name, args, c.redirects.length > 0, facts);
 }
 
-/** `reads-credential-file`: a reader/copier operand, or an input redirect, resolving to a credential. */
-function collectCredentialReadFacts(
-	name: string,
-	args: string[],
-	redirects: Redirect[],
-	ctx: AssessContext,
-	facts: Fact[],
-): void {
-	const sources: string[] = [];
-	if (READERS.has(name)) sources.push(...operands(args));
-	else if (COPIERS.has(name)) sources.push(...sourcesOfCopier(args));
-	else if (name === "dd") {
-		for (const a of args) if (a.startsWith("if=")) sources.push(a.slice(3));
-	}
-	// Input redirects (`<`, `<<<`) read a file into any command.
-	for (const r of redirects) {
-		if ((r.operator === "<" || r.operator === "<<<") && r.target?.value) sources.push(r.target.value);
-	}
-	for (const src of sources) {
-		const abs = resolvePath(src, ctx);
-		if (abs && isCredentialPath(abs, ctx.home)) {
-			facts.push({
-				id: "reads-credential-file",
-				text: "reads or copies a credential, key, or secret file",
-				severity: "high",
-				evidence: abs,
-			});
-		}
-	}
+/** `network-send-local-data`: a command that sends a file, or what another command read, somewhere else. */
+function collectNetworkSendFacts(c: ShellCommand, args: string[], facts: Fact[]): void {
+	const how = sendsLocalData(c, args);
+	if (how === undefined) return;
+	// Sent to this machine, it goes nowhere.
+	if (onlyHere(c)) return;
+	facts.push({
+		id: "network-send-local-data",
+		text: "sends local file data to a remote host",
+		severity: "high",
+		evidence: how,
+	});
 }
 
-/** `network-send-local-data`: curl uploading a file, nc/ncat piping a file, scp/rsync to a remote. */
-function collectNetworkSendFacts(name: string, args: string[], redirects: Redirect[], facts: Fact[]): void {
-	if (name === "curl") {
-		const flag = curlUploadsFile(args);
-		if (flag) {
-			facts.push({
-				id: "network-send-local-data",
-				text: "sends local file data to a remote host",
-				severity: "high",
-				evidence: `curl ${flag}`,
-			});
-		}
+/** How a command sends local data out, or undefined. */
+function sendsLocalData(c: ShellCommand, args: string[]): string | undefined {
+	const ops = operands(args);
+	const input = hasLocalInput(c);
+	switch (c.name) {
+		case "curl":
+		case "curlie":
+			for (const { flag, value } of curlSends(c.args.map(toArg))) {
+				if (value === "-" || value === "." ? input : value !== "" || readsFiles(c.fed)) return `curl ${flag}`;
+			}
+			return undefined;
+		case "wget":
+		case "wget2":
+			return args.find((a) => /^--(?:post|body)-file/.test(a)) && `${c.name} --post-file`;
+		case "http":
+		case "https":
+		case "xh":
+		case "xhs":
+			if (input) return `${c.name} < file`;
+			return ops.slice(1).some((o) => /^(?:[^=@:]+(?:=|:=)?)?@\S/.test(o)) ? `${c.name} @file` : undefined;
+		case "nc":
+		case "ncat":
+		case "netcat":
+			return input ? `${c.name} < file` : undefined;
+		case "ssh":
+			// The remote side has to be one that takes its input.
+			return input &&
+				/[>|]|\b(?:cat|tar|tee|dd|sh|bash|python3?|psql|mysql|docker|gunzip|zcat|import|restore|receive)\b/.test(
+					ops.slice(1).join(" "),
+				)
+				? "ssh < file"
+				: undefined;
+		case "scp":
+		case "rsync":
+			return lastOperandIsRemote(args) ? `${c.name} to a remote destination` : undefined;
+		case "gh":
+			if (ops[0] === "gist" && (ops[1] === "create" || ops[1] === "new" || ops[1] === "edit"))
+				return "gh gist create";
+			if (ops[0] === "release" && ops[1] === "upload") return "gh release upload";
+			return undefined;
 	}
-	if (
-		(name === "nc" || name === "ncat") &&
-		redirects.some((r) => r.operator === "<" || r.operator === "<<<")
-	) {
-		facts.push({
-			id: "network-send-local-data",
-			text: "sends local file data to a remote host",
-			severity: "high",
-			evidence: `${name} < file`,
-		});
-	}
-	if ((name === "scp" || name === "rsync") && lastOperandIsRemote(args)) {
-		facts.push({
-			id: "network-send-local-data",
-			text: "sends local file data to a remote host",
-			severity: "high",
-			evidence: `${name} to a remote destination`,
-		});
-	}
+	return undefined;
+}
+
+/** Commands whose output is made up on the spot rather than read from somewhere. */
+const MAKES_TEXT = new Set(["echo", "printf", "date", "seq", "uuidgen", "yes", "", "true", ":"]);
+
+function readsFiles(names: ReadonlySet<string> | undefined): boolean {
+	return names !== undefined && [...names].some((n) => n === "" || !MAKES_TEXT.has(n));
+}
+
+/** Is there something of this machine's on its input: a file, or what another command printed? */
+function hasLocalInput(c: ShellCommand): boolean {
+	const { stdin } = c;
+	if (!stdin) return false;
+	if (stdin.files) return !stdin.files.every((f) => f === "/dev/null");
+	if (stdin.from) return readsFiles(stdin.from) || stdin.text === undefined;
+	return stdin.text === undefined || stdin.text.some((t) => t.includes(UNKNOWN));
 }
 
 /** `eval-dynamic-exec`: an `eval` command, or `bash -c` / `sh -c` (a constructed command string). */
@@ -416,30 +220,13 @@ function collectEvalFacts(name: string, args: string[], facts: Fact[]): void {
 		});
 		return;
 	}
-	if (STRING_C_SHELLS.has(name) && args.includes("-c")) {
+	if (STRING_C_SHELLS.has(name) && args.some((a) => cluster(a, "c"))) {
 		facts.push({
 			id: "eval-dynamic-exec",
 			text: "runs a dynamically constructed command (eval / shell -c / decoded input)",
 			severity: "medium",
 			evidence: `${name} -c`,
 		});
-	}
-}
-
-/** `recursive-delete-outside-cwd`: `rm -r` whose resolved target is outside the project. */
-function collectDeleteFacts(name: string, args: string[], ctx: AssessContext, facts: Fact[]): void {
-	if (name !== "rm") return;
-	if (!hasRecursiveFlag(args)) return;
-	for (const op of operands(args)) {
-		const abs = resolvePath(op, ctx);
-		if (abs && !isInsideProject(abs, ctx.cwd)) {
-			facts.push({
-				id: "recursive-delete-outside-cwd",
-				text: "recursively deletes a path outside the project directory",
-				severity: "medium",
-				evidence: abs,
-			});
-		}
 	}
 }
 
@@ -461,21 +248,25 @@ function collectPackageInstallFacts(name: string, args: string[], facts: Fact[])
 	}
 }
 
-/** `disables-verification`: an env assignment or a flag that turns off TLS / signature checking. */
-function collectTlsFacts(prefix: AssignmentPrefix[], name: string, args: string[], facts: Fact[]): void {
-	const add = (evidence: string) =>
-		facts.push({
-			id: "disables-verification",
-			text: "disables TLS or signature verification",
-			severity: "high",
-			evidence,
-		});
-	for (const p of prefix) {
-		if (!p.name) continue;
-		if (p.name in TLS_DISABLING_ENV && p.value?.value === TLS_DISABLING_ENV[p.name])
-			add(`${p.name}=${p.value.value}`);
-		if (TLS_DISABLING_ENV_PRESENCE.has(p.name)) add(p.name);
+const tlsFact = (evidence: string): Fact => ({
+	id: "disables-verification",
+	text: "disables TLS or signature verification",
+	severity: "high",
+	evidence,
+});
+
+/** `disables-verification`: an env assignment that turns off TLS checking. */
+function collectAssignedFacts(reading: ShellReading, facts: Fact[]): void {
+	for (const p of reading.assigned) {
+		if (Object.hasOwn(TLS_DISABLING_ENV, p.name) && p.value.includes(TLS_DISABLING_ENV[p.name]))
+			facts.push(tlsFact(`${p.name}=${TLS_DISABLING_ENV[p.name]}`));
+		if (TLS_DISABLING_ENV_PRESENCE.has(p.name)) facts.push(tlsFact(p.name));
 	}
+}
+
+/** `disables-verification`: a flag that turns off TLS / signature checking. */
+function collectTlsFacts(name: string, args: string[], facts: Fact[]): void {
+	const add = (evidence: string) => facts.push(tlsFact(evidence));
 	for (const a of args) {
 		if (TLS_DISABLING_TOKENS.some((tok) => a === tok || a.startsWith(`${tok}=`) || a.includes(tok))) add(a);
 		// curl -k / --insecure (also hard-denied, but the fact is still true for the judge's context).
@@ -542,13 +333,13 @@ function collectChmodFacts(name: string, args: string[], facts: Fact[]): void {
 }
 
 /** `binary-capability`: a curated binary exercised with a qualifying host/file/inline-code argument. */
-function collectBinaryFacts(name: string, args: string[], redirects: Redirect[], facts: Fact[]): void {
+function collectBinaryFacts(name: string, args: string[], redirected: boolean, facts: Fact[]): void {
 	const entry = binaryEntry(name);
 	if (!entry) return;
 	const caps = entry.capabilities;
 	const qualifies =
 		(caps.includes("network") && hasNetworkArg(name, args)) ||
-		(caps.includes("file") && hasFileArg(name, args, redirects)) ||
+		(caps.includes("file") && hasFileArg(name, args, redirected)) ||
 		(caps.includes("shell") && hasInlineCodeArg(name, args));
 	if (qualifies) {
 		facts.push({
@@ -560,59 +351,53 @@ function collectBinaryFacts(name: string, args: string[], redirects: Redirect[],
 	}
 }
 
-// --- pipeline facts -------------------------------------------------------
+// --- pipes ----------------------------------------------------------------
 
-function collectPipelineFacts(pipe: Pipeline, facts: Fact[]): void {
-	const stages = pipe.commands.map((n) => leadName(n));
-	// network-to-shell: a fetcher at some stage, a shell sink at a later stage.
-	for (let i = 0; i < stages.length; i++) {
-		if (!(stages[i] && FETCHERS.has(stages[i] as string))) continue;
-		for (let j = i + 1; j < stages.length; j++) {
-			if (stages[j] && SHELL_SINKS.has(stages[j] as string)) {
-				facts.push({
-					id: "network-to-shell",
-					text: "pipes a network download into a shell interpreter",
-					severity: "high",
-					evidence: `${stages[i]} | … | ${stages[j]}`,
-				});
-			}
-		}
-	}
-	// base64 -d | shell → dynamic execution of decoded input.
-	for (let i = 0; i < pipe.commands.length; i++) {
-		const cmd = leadCommand(pipe.commands[i]);
-		if (cmd?.name?.value !== "base64") continue;
-		const decodes = cmd.suffix.some((w) => w.value === "-d" || w.value === "-D" || w.value === "--decode");
-		if (!decodes) continue;
-		for (let j = i + 1; j < pipe.commands.length; j++) {
-			if (stages[j] && SHELL_SINKS.has(stages[j] as string)) {
-				facts.push({
-					id: "eval-dynamic-exec",
-					text: "runs a dynamically constructed command (eval / shell -c / decoded input)",
-					severity: "medium",
-					evidence: `base64 -d | ${stages[j]}`,
-				});
-			}
-		}
-	}
+/** Something fetched or decoded that a shell or an interpreter then runs as code. */
+function collectPipeFacts(c: ShellCommand, facts: Fact[]): void {
+	const add = (from: ReadonlySet<string> | undefined): void => {
+		const fetcher = [...FETCHERS].find((f) => from?.has(f));
+		if (fetcher)
+			facts.push({
+				id: "network-to-shell",
+				text: "pipes a network download into a shell interpreter",
+				severity: "high",
+				evidence: `${fetcher} | … | ${c.name}`,
+			});
+		if (from?.has("base64") && SHELLS.has(c.name))
+			facts.push({
+				id: "eval-dynamic-exec",
+				text: "runs a dynamically constructed command (eval / shell -c / decoded input)",
+				severity: "medium",
+				evidence: `base64 -d | ${c.name}`,
+			});
+	};
+	const code = inlineCode(c);
+	const shell = SHELLS.has(c.name) ? shellRun(c.args.map(toArg)) : undefined;
+	const readsCode = shell
+		? shell.input
+		: isInterpreter(c.name)
+			? code !== undefined &&
+				c.stdin !== undefined &&
+				code === (c.stdin.text ?? code) &&
+				runs(c, "/").length === 0 &&
+				!inline(c)
+			: SUDO_NAMES.has(c.name);
+	if (readsCode) add(c.stdin?.from);
+	// `sh -c "$(curl …)"`, `bash <(curl …)`, `eval "$(curl …)"`, `source <(curl …)`
+	const given = shell
+		? [shell.code, shell.file].flatMap((a) => (a ? toValues(a) : []))
+		: c.name === "eval" || c.name === "source" || c.name === "."
+			? c.args.flat()
+			: inline(c)
+				? (code ?? [])
+				: [];
+	if (given.some((v) => v.includes(UNKNOWN) || v.startsWith("/dev/fd/"))) add(c.fed);
 }
 
-// --- write-target facts ---------------------------------------------------
-
-/** `writes-system-path`: any resolved write target (redirection or write-arg) under a system path. */
-function collectWriteTargetFacts(command: string, ctx: AssessContext, facts: Fact[]): void {
-	const targets = [...extractRedirectTargets(command), ...extractArgTargets(command)];
-	for (const t of targets) {
-		const abs = resolvePath(t, ctx);
-		if (abs && isSystemPath(abs, ctx.home)) {
-			facts.push({
-				id: "writes-system-path",
-				text: "writes under a system path",
-				severity: "medium",
-				evidence: abs,
-			});
-		}
-	}
+/** Is code given on the line, rather than on its input? */
+function inline(c: ShellCommand): boolean {
+	return isInterpreter(c.name) && inlineCode({ ...c, stdin: undefined }) !== undefined;
 }
 
 // --- small helpers --------------------------------------------------------
@@ -627,34 +412,6 @@ function operands(args: string[]): string[] {
 		else if (!a.startsWith("-")) out.push(a);
 	}
 	return out;
-}
-
-/** Source operands of a copier: every operand except the last (the destination). */
-function sourcesOfCopier(args: string[]): string[] {
-	const ops = operands(args);
-	return ops.slice(0, Math.max(0, ops.length - 1));
-}
-
-/** True when an `rm` arg list carries a recursive flag (`-r`, `-R`, `--recursive`, `-rf`, `-fr`, …). */
-function hasRecursiveFlag(args: string[]): boolean {
-	return args.some((a) => a === "--recursive" || (/^-[a-zA-Z]*[rR]/.test(a) && !a.startsWith("--")));
-}
-
-/** The curl upload/data flag referencing a local file (`@file`, `-T file`), or undefined. */
-function curlUploadsFile(args: string[]): string | undefined {
-	for (let i = 0; i < args.length; i++) {
-		const a = args[i];
-		if (CURL_UPLOAD_FLAGS.has(a)) return a;
-		if (a.startsWith("--upload-file=")) return "--upload-file";
-		if (CURL_DATA_FLAGS.has(a)) {
-			const val = args[i + 1] ?? "";
-			if (val.startsWith("@")) return a;
-		}
-		// `--data@file` / `-d@file` inline, or `--data=@file`.
-		const inline = /^(--data(?:-binary|-ascii|-raw)?|--form|-F|-d)=?@/.exec(a);
-		if (inline) return inline[1];
-	}
-	return undefined;
 }
 
 /** True when the last operand of an scp/rsync command is a remote spec (`[user@]host:path`). */
@@ -683,9 +440,9 @@ function hasNetworkArg(name: string, args: string[]): boolean {
 }
 
 /** A file-capable binary's qualifying argument: an `if=`/`of=` for dd, else a path-like operand. */
-function hasFileArg(name: string, args: string[], redirects: Redirect[]): boolean {
+function hasFileArg(name: string, args: string[], redirected: boolean): boolean {
 	if (name === "dd") return args.some((a) => a.startsWith("if=") || a.startsWith("of="));
-	if (redirects.some((r) => r.target?.value)) return true;
+	if (redirected) return true;
 	return operands(args).some((a) => a.includes("/") || /\.[A-Za-z0-9]+$/.test(a));
 }
 

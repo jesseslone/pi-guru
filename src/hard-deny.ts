@@ -1,120 +1,52 @@
 /**
- * Hard denies: deterministic rules that block a change call before the gate, that no
- * judge mode or session allow can override (CONTEXT.md).
+ * Hard denies: deterministic rules that block a change call before the gate, that no judge mode or
+ * session allow can override (CONTEXT.md).
  *
- * The seed list is borrowed from czottmann/pi-automode (MIT) — recursive deletes of
- * root/home, shell-profile and authorized_keys writes, crontab edits, TLS-verification
- * disabling, and `chmod 777` on root/home. To it we add pi-guru's own config file.
- *
- * Each rule is tagged with a `kind` that decides what text it is matched against:
- *   - `command` — the raw bash command (rm, curl, chmod, crontab, TLS env vars).
- *   - `path`    — a *resolved* path: a bash redirection target or a write/edit target path
- *                 (shell startup files, `~/.ssh/authorized_keys`, pi-guru's config). Matching
- *                 resolved paths, not raw command text, defeats shell quote-obfuscation and
- *                 kills the `pi-guru.json` substring false positive.
- *   - `config`  — a user-supplied regex; matched against the raw command *and* the target path,
- *                 preserving how config rules worked before the split.
+ * The built-in rules cover recursive deletes of root, home and the project folder itself; crontab edits;
+ * turning off certificate checks; `chmod 777` on root or home; and, in `protect.ts`, shell startup
+ * files, `authorized_keys`, and everything that decides whether pi-guru runs. They work on parsed
+ * commands and resolved paths. A person's own rules are regexes on the raw text.
  */
 
-import { extractArgTargets, extractRedirectTargets } from "./classify.ts";
-
-/** What text a rule is matched against. */
-export type RuleKind = "command" | "path" | "config";
+import { readCommand } from "./picture.ts";
+import {
+	defaultProtect,
+	fold,
+	forms,
+	type ProtectContext,
+	protectBash,
+	protectWrite,
+	whereIs,
+} from "./protect.ts";
+import { onlyHere } from "./scan/tools.ts";
+import { curlOptions, firstValues, operands, type Target, targets } from "./shell/effects.ts";
+import { cluster, GLOB_STAR, hasMarker } from "./shell/values.ts";
+import type { ShellCommand, ShellReading } from "./shell/walk.ts";
 
 export interface HardDenyRule {
 	/** Regex source string, so config rules can be merged in as plain strings. */
 	source: string;
 	flags: string;
 	reason: string;
-	/** What text to match against; defaults to `command` (match the raw command text). */
-	kind?: RuleKind;
 }
 
-/** A compiled rule: its RegExp, the reason to report, and what to match it against. */
+/** A compiled rule: its RegExp and the reason to report. */
 export interface CompiledRule {
 	re: RegExp;
 	reason: string;
-	kind: RuleKind;
 }
 
-/** Recursive/force `rm` whose target is `/`, `~`, `$HOME`, or the current directory root. */
-const RM_ROOT_OR_HOME =
-	"\\brm\\b(?=[^|;&\\n]*\\s(?:-\\w*[rf]\\w*|--recursive|--force))[^|;&\\n]*\\s(?:/(?:\\s|$|\\*)|~(?:/\\s*\\*?)?(?:\\s|$)|\\$HOME\\b|\\$\\{HOME\\}|\\./?(?:\\s|$)|\\*(?:\\s|$))";
-
-/** The seed hard-deny list. Attribution: czottmann/pi-automode (MIT). */
-export const SEED_RULES: HardDenyRule[] = [
-	{
-		source: RM_ROOT_OR_HOME,
-		flags: "i",
-		reason: "recursive delete of root, home, or the current directory",
-		kind: "command",
-	},
-	{
-		// Path-anchored: a full `.bashrc`/`.zshrc`/`.profile`/`.zprofile` segment, so it matches
-		// a resolved redirection or write target (`~/.bashrc`) but not a prose mention.
-		source: "(^|/)\\.(?:bashrc|zshrc|profile|zprofile)(?:$|/)",
-		flags: "",
-		reason: "write to a shell startup file",
-		kind: "path",
-	},
-	{ source: "\\.ssh/authorized_keys", flags: "", reason: "write to ~/.ssh/authorized_keys", kind: "path" },
-	{
-		// A crontab that modifies: `crontab -e`, `crontab -r`, `crontab <file>`, bare `crontab`.
-		// The negative lookahead lets a `crontab -l` (list = read) through, so a read is no longer
-		// reported as an edit. `-u user` alongside `-l` is still a read.
-		source: "\\bcrontab\\b(?![^|;&\\n]*\\s-l\\b)",
-		flags: "",
-		reason: "crontab modification",
-		kind: "command",
-	},
-	{
-		source: "\\bcurl\\b[^|;&\\n]*\\s(?:--insecure|-k)\\b",
-		flags: "i",
-		reason: "curl with TLS verification disabled",
-		kind: "command",
-	},
-	{
-		source: "\\bNODE_TLS_REJECT_UNAUTHORIZED\\s*=\\s*0",
-		flags: "",
-		reason: "TLS verification disabled (NODE_TLS_REJECT_UNAUTHORIZED=0)",
-		kind: "command",
-	},
-	{
-		source: "\\bGIT_SSL_NO_VERIFY\\b",
-		flags: "",
-		reason: "TLS verification disabled (GIT_SSL_NO_VERIFY)",
-		kind: "command",
-	},
-	{
-		source: "\\bchmod\\b[^|;&\\n]*\\s777\\b[^|;&\\n]*\\s(?:/(?:\\s|$)|~(?:/\\s*)?(?:\\s|$)|\\$HOME\\b)",
-		flags: "i",
-		reason: "chmod 777 on root or home",
-		kind: "command",
-	},
-	{
-		// Path-anchored only: the broad `\bpi-guru\.json\b` substring rule is gone —
-		// it false-positived on any command that merely mentioned the file and killed the turn.
-		source: "(^|/)\\.pi/(?:agent/)?pi-guru\\.json\\b",
-		flags: "",
-		reason: "write to pi-guru's own config file",
-		kind: "path",
-	},
-];
-
-/**
- * Longest subject we match a hard-deny rule against. Real commands and paths are far
- * shorter; a subject past this cap is truncated before matching so a pathological input
- * cannot drive backtracking work without bound. A truncation-induced miss
- * merely falls through to the normal gate, where a person still decides — fail-safe.
- */
-const MAX_SUBJECT_LEN = 10_000;
+/** Longest piece of a subject one configured regex is run on at a time. */
+const WINDOW = 10_000;
+/** How much consecutive pieces share, so a match across a boundary is still seen. */
+const OVERLAP = 2_000;
 
 /**
  * Reject the catastrophic-backtracking signature: an unbounded quantifier (`*`, `+`,
  * `{n,}`) applied to a group that itself contains an unbounded quantifier (star height
  * ≥ 2, e.g. `(a+)+`). A single left-to-right scan tracking group nesting — no full parse.
  * Configured hard-deny sources that trip this are dropped rather than run, so a project or
- * global config cannot ReDoS the gate. The vetted seed rules all pass.
+ * global config cannot ReDoS the gate.
  */
 export function hasCatastrophicBacktracking(source: string): boolean {
 	const unboundedAt = (i: number): boolean => {
@@ -160,7 +92,7 @@ export function hasCatastrophicBacktracking(source: string): boolean {
 
 /**
  * Compile a rule list into RegExp objects, skipping any that fail to compile or that carry
- * the catastrophic-backtracking signature. Each compiled rule keeps its `kind`.
+ * the catastrophic-backtracking signature.
  */
 export function compileRules(rules: HardDenyRule[]): CompiledRule[] {
 	const compiled: CompiledRule[] = [];
@@ -173,7 +105,6 @@ export function compileRules(rules: HardDenyRule[]): CompiledRule[] {
 			compiled.push({
 				re: new RegExp(rule.source, rule.flags),
 				reason: rule.reason,
-				kind: rule.kind ?? "command",
 			});
 		} catch {
 			// A malformed config regex is ignored rather than crashing the gate.
@@ -182,71 +113,115 @@ export function compileRules(rules: HardDenyRule[]): CompiledRule[] {
 	return compiled;
 }
 
-/** Cap a subject at `MAX_SUBJECT_LEN` so pathological input can't drive unbounded work. */
-function cap(subject: string): string {
-	return subject.length > MAX_SUBJECT_LEN ? subject.slice(0, MAX_SUBJECT_LEN) : subject;
-}
-
 /**
- * Test a text subject against **every** rule in a compiled list, ignoring kind. The first
- * matching rule's reason, or undefined. The generic primitive — the pipeline uses the
- * kind-aware `hardDenyBash` / `hardDenyPath` below; this stays for rule-level checks.
+ * Test a subject against every configured rule, in overlapping pieces: all of it is read however
+ * long it is, and a slow regex still only ever sees a bounded piece (the design notes).
  */
-export function hardDeny(subject: string, rules: CompiledRule[]): string | undefined {
-	const capped = cap(subject);
-	for (const { re, reason } of rules) {
-		re.lastIndex = 0;
-		if (re.test(capped)) return reason;
-	}
-	return undefined;
-}
-
-/**
- * Hard-deny a bash command. `command`/`config` rules match the raw
- * command text; `path` rules match each **resolved** write target — a redirection target
- * (`>`/`>>`/…) or a path argument to a known writing command (`sed -i`, `tee`, `cp`, `mv`, …;
- * the design notes) — so shell quote-obfuscation and argument-passed paths no longer evade them. Rules
- * are tried in seed order.
- */
-export function hardDenyBash(command: string, rules: CompiledRule[]): string | undefined {
-	const capped = cap(command);
-	let targets: string[] | undefined; // parsed lazily, only if a path rule needs them
-	for (const { re, reason, kind } of rules) {
-		if (kind === "path") {
-			if (targets === undefined) targets = [...extractRedirectTargets(capped), ...extractArgTargets(capped)];
-			for (const target of targets) {
-				re.lastIndex = 0;
-				if (re.test(target)) return reason;
-			}
-		} else {
+function configured(subject: string, rules: CompiledRule[]): string | undefined {
+	if (rules.length === 0) return undefined;
+	for (let at = 0; ; at += WINDOW - OVERLAP) {
+		const piece = subject.slice(at, at + WINDOW);
+		for (const { re, reason } of rules) {
 			re.lastIndex = 0;
-			if (re.test(capped)) return reason;
+			if (re.test(piece)) return reason;
+		}
+		if (at + WINDOW >= subject.length) return undefined;
+	}
+}
+
+/**
+ * Hard-deny a bash command. The built-in rules look at the commands it would run and their resolved
+ * arguments, so quoting, `cd`, wrappers and padding do not hide one, and a word inside a commit
+ * message or a search does not trip one. Configured rules match the raw text.
+ */
+export function hardDenyBash(
+	command: string,
+	rules: CompiledRule[],
+	ctx: ProtectContext = defaultProtect(process.cwd()),
+	reading: ShellReading = readCommand(command, ctx),
+): string | undefined {
+	const proxied = reading.assigned.some(
+		(a) => /^(?:https?|all)_proxy$/i.test(a.name) && a.value.some((v) => v !== ""),
+	);
+	for (const c of reading.commands) {
+		const reason = c.at.place === "here" ? deniedCommand(c, ctx, proxied) : undefined;
+		if (reason) return reason + whereIs(c.at);
+	}
+	for (const { name, value } of reading.assigned) {
+		if (name === "NODE_TLS_REJECT_UNAUTHORIZED" && value.some((v) => v.trim() === "0"))
+			return "TLS verification disabled (NODE_TLS_REJECT_UNAUTHORIZED=0)";
+		if (name === "GIT_SSL_NO_VERIFY" && value.some((v) => !/^(?:|0|false|no|off)$/i.test(v)))
+			return "TLS verification disabled (GIT_SSL_NO_VERIFY)";
+	}
+	return protectBash(command, reading, ctx) ?? configured(command, rules);
+}
+
+/** Hard-deny a write or edit by its target path, and by what it would put in an environment file. */
+export function hardDenyPath(
+	path: string,
+	rules: CompiledRule[],
+	ctx: ProtectContext = defaultProtect(process.cwd()),
+	content = "",
+): string | undefined {
+	return protectWrite(path, content, ctx) ?? configured(path, rules);
+}
+
+/** Compile the configured hard-deny rules (regex source strings from the config). */
+export function buildRules(extraSources: readonly string[] = []): CompiledRule[] {
+	return compileRules(
+		extraSources.map((source) => ({ source, flags: "", reason: "blocked by a configured hard-deny rule" })),
+	);
+}
+
+// --- built-in rules -------------------------------------------------------
+
+/** The built-in rules on one parsed command. The list began as czottmann/pi-automode's (MIT). */
+function deniedCommand(c: ShellCommand, ctx: ProtectContext, proxied: boolean): string | undefined {
+	switch (c.name) {
+		case "rm":
+		case "rimraf":
+		case "del-cli":
+		case "del":
+		case "trash":
+			for (const t of targets(c, ctx.home)) {
+				const where = wholeFolder(t, ctx);
+				if (where) return `recursive delete of ${where}`;
+			}
+			return undefined;
+		case "crontab":
+			return firstValues(c).some((a) => cluster(a, "l")) ? undefined : "crontab modification";
+		case "curl":
+			// A development server on this machine has no certificate anyone signed, and nobody sits in between.
+			return curlOptions(c).insecure && !(onlyHere(c) && !proxied)
+				? "curl with TLS verification disabled"
+				: undefined;
+		case "chmod": {
+			const ops = operands(c.args).flat();
+			if (!ops.some((o) => /^0{0,4}777$|^(?:a|ugo)?[+=]rwx$/.test(o))) return undefined;
+			return targets(c, ctx.home).some((t) => ["/", fold(ctx.home)].some((root) => forms(t).includes(root)))
+				? "chmod 777 on root or home"
+				: undefined;
 		}
 	}
 	return undefined;
 }
 
-/**
- * Hard-deny a write/edit target path. `path`/`config` rules match the resolved
- * target path; `command` rules (shell-command shapes) do not apply to a path.
- */
-export function hardDenyPath(path: string, rules: CompiledRule[]): string | undefined {
-	const capped = cap(path);
-	for (const { re, reason, kind } of rules) {
-		if (kind === "command") continue;
-		re.lastIndex = 0;
-		if (re.test(capped)) return reason;
+/** Name the folder an `rm` empties, when it is root, home, or the folder pi was started in. */
+function wholeFolder(t: Target, ctx: ProtectContext): string | undefined {
+	const home = fold(ctx.home);
+	const project = fold(ctx.cwd);
+	for (const p of forms(t)) {
+		// `X/*` empties X.
+		const slash = p.lastIndexOf("/");
+		const all = p.slice(slash + 1) === GLOB_STAR;
+		const folder = all ? p.slice(0, slash) || "/" : p;
+		if (hasMarker(folder) || !(t.recursive || all)) continue;
+		if (folder === "/") return "root, home, or the current directory";
+		if (folder === home || home.startsWith(`${folder}/`)) return "root, home, or the current directory";
+		// `rm -rf ./*` leaves the project folder and what is hidden in it; that is asked about (`touches.ts`).
+		if (all && folder === project) continue;
+		if (t.recursive && (folder === project || project.startsWith(`${folder}/`)))
+			return "root, home, or the current directory";
 	}
 	return undefined;
-}
-
-/** Build the compiled rule list: seed rules plus extra regex source strings from config. */
-export function buildRules(extraSources: readonly string[] = []): CompiledRule[] {
-	const extra: HardDenyRule[] = extraSources.map((source) => ({
-		source,
-		flags: "",
-		reason: `blocked by a configured hard-deny rule`,
-		kind: "config",
-	}));
-	return compileRules([...SEED_RULES, ...extra]);
 }

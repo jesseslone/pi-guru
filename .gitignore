@@ -6,3 +6,6 @@ dist/
 docs/prose/*.json
 bench/cache/
 bench/results/
+bench/agentdojo/.venv/
+bench/agentdojo/**/__pycache__/
+bench/agentdojo/.pytest_cache/

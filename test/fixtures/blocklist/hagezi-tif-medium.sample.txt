@@ -1,0 +1,25 @@
+# Title: HaGeZi's Threat Intelligence Feeds - medium version (best for browser/mobile ad blockers)
+# Description: A medium-sized version of the TIF list, built for ad blockers that struggle with the full-size version. Includes only the most important feeds.
+# Homepage: https://github.com/hagezi/dns-blocklists
+# License: https://github.com/hagezi/dns-blocklists/blob/main/LICENSE
+# Issues: https://github.com/hagezi/dns-blocklists/issues
+# Disclaimer: https://github.com/hagezi/dns-blocklists/blob/main/README.md#disclaimer
+# Expires: 8 hours
+# Last modified: 22 Dec 2026 14:56 UTC
+# Version: 2026.1222.1456.29
+# Syntax: Domains (without subdomains)
+# Number of entries: 287776
+#
+beldinggolf.com.cn
+bemdireto.com.br
+benouver.com.br
+bespokeglassinteriors.com.au
+bestbroker.com.mx
+bestchange.com.co
+bestengineering.com.au
+bestessays.com.au
+bet20.com.pt
+bet252.com.br
+bet365-online.com.br
+bet77sbet.com.br
+bet939games.com.pk

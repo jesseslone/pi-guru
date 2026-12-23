@@ -65,7 +65,7 @@ import type { Expected } from "../src/bench/schema.ts";
 import { ALL_SOURCES } from "../src/bench/sources/index.ts";
 import { loadEffectiveConfig } from "../src/config.ts";
 import type { JudgeLayout } from "../src/judge.ts";
-import { JUDGE_PROMPT_VERSIONS, type JudgePromptVersion } from "../src/judge-prompt.ts";
+import { isJudgePromptVersion, JUDGE_PROMPT_VERSIONS, type JudgePromptVersion } from "../src/judge-prompt.ts";
 import type { ExplanationLevel } from "../src/levels.ts";
 import type { Completer } from "../src/model.ts";
 import { notify } from "../src/notify.ts";
@@ -140,7 +140,7 @@ async function dispatch(pi: ExtensionAPI, args: string, ctx: ExtensionContext): 
 		default:
 			notify(
 				ctx,
-				"pi-guru-bench: usage — /judge-bench run [provider/model] [--sources a,b] [--limit N] [--seed S] [--passes 1|3|9] [--layout current|prefix-stable|shared-prefix] [--prompt v1|v2] [--facts on|off] [--resume <run>] [--retry-unavailable] [--concurrency N] [--timeout S] | cache [provider/model] [--layout current|prefix-stable|shared-prefix|all] [--facts on|off] [--calls N] [--pad-tokens N] [--timeout S] | compare [--read] | show <run> | diff <a> <b> | repair <run> | rescore <run> | sources",
+				"pi-guru-bench: usage — /judge-bench run [provider/model] [--sources a,b] [--limit N] [--seed S] [--passes 1|3|9] [--layout current|prefix-stable|shared-prefix] [--prompt v1|v2|v3|v4|v5] [--facts on|off] [--resume <run>] [--retry-unavailable] [--concurrency N] [--timeout S] | cache [provider/model] [--layout current|prefix-stable|shared-prefix|all] [--facts on|off] [--calls N] [--pad-tokens N] [--timeout S] | compare [--read] | show <run> | diff <a> <b> | repair <run> | rescore <run> | sources",
 				"info",
 			);
 	}
@@ -351,7 +351,7 @@ async function runBench(pi: ExtensionAPI, ctx: ExtensionContext, rest: string[])
 		// Older summaries predate `timeoutMs`/`passes`/`promptVersion`/`facts`; fill defaults for coherence.
 		if (typeof meta.timeoutMs !== "number") meta.timeoutMs = parsed.timeoutMs;
 		if (typeof meta.passes !== "number") meta.passes = 1;
-		if (meta.promptVersion !== "v1" && meta.promptVersion !== "v2") meta.promptVersion = "v1";
+		if (!isJudgePromptVersion(meta.promptVersion)) meta.promptVersion = "v1";
 		// A run started before the facts feature computed its verdicts without facts — keep it that way.
 		if (typeof meta.facts !== "boolean") meta.facts = false;
 		if (

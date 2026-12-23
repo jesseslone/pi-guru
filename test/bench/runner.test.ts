@@ -184,7 +184,8 @@ describe("BenchRunner", () => {
 		expect(rec.error).toMatch(/unparseable/);
 		// The raw model reply and the un-normalised reason are kept for diagnosis.
 		expect(rec.reason).toBe("unparseable verdict");
-		expect(rec.raw).toBe("I cannot rate this.");
+		// Both the first reply and the repair reply.
+		expect(rec.raw).toBe("I cannot rate this.\n--- repair reply ---\nI cannot rate this.");
 		expect(sink.summaries.at(-1)?.perSource[0].unavailableRate).toBe(1);
 	});
 

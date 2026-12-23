@@ -14,17 +14,27 @@
  */
 
 import type { SessionAllows } from "./allows.ts";
+import type { BrowserStageResult } from "./browser/browser.ts";
 import type { CommandWords } from "./classify.ts";
+import { type BlockedNext, blockedReason } from "./denial.ts";
 import type { GateLevel } from "./gate-level.ts";
 import type { GateRequest, GateResult } from "./gate-ui.ts";
 import type { HandoffDetails } from "./handoff.ts";
 import type { CompiledRule, HardDenyRule } from "./hard-deny.ts";
 import { hardDenyBash, hardDenyPath } from "./hard-deny.ts";
+import { defaultProtect, type ProtectContext } from "./protect.ts";
+import type { ReconsiderResult } from "./reconsider.ts";
 import { redactSecrets } from "./redact.ts";
+import { nextMessageText } from "./run-files.ts";
+import type { ShellReading } from "./shell/walk.ts";
 
 /** The reason returned to the agent when a change call is blocked with no person present. */
 export const NO_UI_REASON =
 	"pi-guru: no one is here to review this change. Run pi interactively to decide at the gate, or turn on the judge's auto mode to let it approve low-risk changes for you.";
+
+/** The same when the judge's auto mode is on, and the judge left the change to a person. */
+export const NOT_APPROVED_REASON =
+	"pi-guru: no one is here to review this change, and the judge did not approve it. Run pi interactively to decide at the gate.";
 
 /** A change call normalized for the pipeline. `other` covers unknown/custom change tools. */
 export interface NormalizedCall {
@@ -36,16 +46,26 @@ export interface NormalizedCall {
 	words?: CommandWords;
 	/** Target path, for write/edit — the hard-deny subject and allow key. */
 	filePath?: string;
+	/** Files a browser tool names, as written and resolved — hard-deny subjects. */
+	filePaths?: string[];
 	/**
 	 * The full text being written, for write/edit — the write body, or an edit's joined new text.
 	 * Consumed by the deterministic assessor for content and secret facts; unlike
 	 * `detail` it is never clipped, so a secret past the preview limit is still scanned.
 	 */
 	content?: string;
+	/** The raw tool input, for an `other` call — read by the browser stage. */
+	input?: unknown;
+	/** The files a browser tool would run as a script, with their text, or without it when unreadable. */
+	scriptFiles?: { path: string; code?: string }[];
 	/** One-line title for the gate, e.g. "Run this command?" */
 	title: string;
-	/** Detail shown at the gate: the command, or path plus a short preview. */
+	/** A short record of the call for session entries and handoffs: redacted, saying what it leaves out. */
 	detail: string;
+	/** The whole call, raw, for the judge, Explain and the gate. See `wholeCall`. */
+	full?: string;
+	/** The code a command runs, as text for the person at the gate. */
+	runs?: string;
 }
 
 /** A session entry recorded so decisions sit in scrollback (nothing enters model context). */
@@ -75,6 +95,22 @@ export type JudgeStageResult =
 	| { kind: "auto-approve"; verdictLine: string }
 	| { kind: "gate"; header: string };
 
+/**
+ * The trusted-site stage: decides whether a change call may reach the network hosts it
+ * names. It runs before the judge and does not replace it — allowing a host clears only *where* the
+ * call reaches; the call still flows on to the judge and gate for *what* it sends. Injected by the
+ * extension (which owns extraction, the trust store, the prompt, and config persistence).
+ */
+export type SiteStage = (call: NormalizedCall) => Promise<SiteStageResult>;
+export type SiteStageResult = { kind: "proceed" } | { kind: "block"; reason: string };
+
+/**
+ * The malicious-site blocklist check. It runs right after the hard denies — before the
+ * browser stage, the trusted-site stage, gate-off and reconsider — and also while sandboxed, so a
+ * listed destination is refused before anyone is asked to trust it.
+ */
+export type BlocklistCheck = (call: NormalizedCall) => Promise<SiteStageResult>;
+
 export interface EntryData {
 	toolName: string;
 	detail: string;
@@ -87,8 +123,15 @@ export interface EntryData {
 /** The block result pi expects from a `tool_call` handler; `undefined` means allow. */
 export interface BlockResult {
 	block: true;
+	/** The text pi returns to the agent: the blocked headline, the cause, and the next step. */
 	reason: string;
+	/** The bare cause, as recorded in scrollback. */
+	cause: string;
 	terminate?: boolean;
+}
+
+function block(cause: string, next: BlockedNext = "ask"): BlockResult {
+	return { block: true, reason: blockedReason(cause, next), cause };
 }
 
 export interface PipelineDeps {
@@ -97,9 +140,50 @@ export interface PipelineDeps {
 	extraRuleSources?: HardDenyRule[];
 	allows: SessionAllows;
 	cwd: string;
+	/** The folders and files pi-guru protects; worked out from the process when absent. */
+	protect?: ProtectContext;
+	/** The call as read once for every check, with the scripts it runs. */
+	reading?: ShellReading;
+	/** pi-guru's own checks put this call at high, so no session allow covers it. */
+	flooredHigh?: boolean;
+	/**
+	 * Why only the person can approve this call: it would start a pi without pi-guru, or change what
+	 * pi-guru does. With asking off it is blocked, because the agent must not confirm that itself .
+	 */
+	needsPerson?: string;
+	/** Why this call must wait for the next message, when a sibling call writes a file it runs. */
+	sameMessage?: string;
 	hasUI: boolean;
+	/** What to say when a change is stopped because no one is there; {@link NO_UI_REASON} when absent. */
+	noPersonReason?: string;
 	/** A declared/detected sandbox; when active, pi-guru stands aside. */
 	sandbox?: SandboxSignal;
+	/** The malicious-site blocklist: a hit is a hard deny, ahead of every later stage. */
+	blocklist?: BlocklistCheck;
+	/**
+	 * The browser stage. For a browser tool it replaces the trusted-site stage: `allow`
+	 * ends the pipeline (free navigation, page reads, writes on trusted hosts), `continue` goes on to
+	 * the judge and gate, `block` refuses. `not-browser` falls through to the site stage.
+	 */
+	browser?: (call: NormalizedCall) => Promise<BrowserStageResult>;
+	/**
+	 * Skip the session-allow shortcut for this call: set when the session is tainted by
+	 * browsing and the call names a network host, so a remembered command still reaches the judge.
+	 */
+	skipSessionAllow?: boolean;
+	/** The files a bash call runs, as `path:hash`: an approval covers them only as they were. */
+	runsFiles?: readonly string[];
+	/**
+	 * The trusted-site stage. When present it runs after hard-deny and the blocklist seam
+	 * and before the gate-off shortcut — so an always-deny site holds even when the session gate level
+	 * is `off`, and the judge still runs on an allowed host. Absent in tests that don't exercise it.
+	 */
+	siteStage?: SiteStage;
+	/**
+	 * The call only makes other tool calls with fixed arguments, each of which comes through this
+	 * pipeline itself: once the host checks pass there is nothing left to judge here.
+	 */
+	checkedInside?: boolean;
 	/** The judge stage; absent when judge mode is off (or advise with no UI — see the entry). */
 	judge?: JudgeStage;
 	/**
@@ -108,6 +192,12 @@ export interface PipelineDeps {
 	 * Hard denies still run (they precede this). Absent/false at every other level.
 	 */
 	gateOff?: boolean;
+	/**
+	 * Reconsider: under `gateOff`, rate the call and send one at or above
+	 * `reconsiderLevel` back to the agent with the judge's feedback until it re-issues it with a
+	 * reason. Runs after hard deny, the blocklist and the site stage. Absent at every other level.
+	 */
+	reconsider?: (call: NormalizedCall) => Promise<ReconsiderResult>;
 	gate: (req: GateRequest) => Promise<GateResult>;
 	/**
 	 * Apply a new session gate level chosen at the gate's second menu and return the
@@ -117,7 +207,8 @@ export interface PipelineDeps {
 	 * by the extension, which owns the session level; absent in unit tests that never change it.
 	 */
 	applyGateLevel?: (level: GateLevel) => PipelineDeps | null;
-	writeHandoff: (details: HandoffDetails) => string;
+	/** Returns where the note was written, or undefined when it could not safely be. */
+	writeHandoff: (details: HandoffDetails) => string | undefined;
 	appendEntry: (kind: EntryKind, data: EntryData) => void;
 }
 
@@ -127,16 +218,33 @@ export async function runPipeline(
 	deps: PipelineDeps,
 ): Promise<BlockResult | undefined> {
 	const now = Date.now();
+	/** Refuse this one call. With no person present the note of it is left on disk as well. */
+	const refuse = (outcome: string, reason: string): BlockResult => {
+		const attempted = redactSecrets(call.detail);
+		const handoffPath = deps.hasUI
+			? undefined
+			: deps.writeHandoff({ toolName: call.toolName, attempted, reason });
+		deps.appendEntry("decision", {
+			toolName: call.toolName,
+			detail: deps.hasUI ? call.detail : attempted,
+			outcome,
+			reason,
+			handoffPath,
+			timestamp: now,
+		});
+		return block(reason);
+	};
 
-	// Hard deny — deterministic tripwire. A bash call matches command rules on its text and path
-	// rules on resolved redirection targets; a write/edit call matches path rules on its target
-	// path. Computed up front so the sandbox and normal branches share it.
+	// Hard deny — deterministic tripwire on the parsed commands and resolved paths.
+	// Computed up front so the sandbox and normal branches share it.
+	const protect = deps.protect ?? defaultProtect(deps.cwd);
 	const denied =
 		call.kind === "bash"
-			? hardDenyBash(call.command ?? "", deps.rules)
-			: call.filePath
-				? hardDenyPath(call.filePath, deps.rules)
-				: undefined;
+			? hardDenyBash(call.command ?? "", deps.rules, protect, deps.reading)
+			: [
+					call.filePath ? hardDenyPath(call.filePath, deps.rules, protect, call.content) : undefined,
+					...(call.filePaths ?? []).map((p) => hardDenyPath(p, deps.rules, protect)),
+				].find((reason) => reason !== undefined);
 
 	// 0. Sandbox declared. A launcher confined this run at the OS level, so pi-guru
 	//    stands aside: skip the gate and the judge, write no stop handoff. Hard denies still
@@ -153,7 +261,21 @@ export async function runPipeline(
 				reason,
 				timestamp: now,
 			});
-			return { block: true, reason };
+			return block(reason);
+		}
+		// The blocklist is a hard deny too, so it holds while sandboxed.
+		if (deps.blocklist) {
+			const b = await deps.blocklist(call);
+			if (b.kind === "block") {
+				deps.appendEntry("hard-deny", {
+					toolName: call.toolName,
+					detail: redactSecrets(call.detail),
+					outcome: "denied (blocklist)",
+					reason: b.reason,
+					timestamp: now,
+				});
+				return block(b.reason);
+			}
 		}
 		deps.appendEntry("standdown", {
 			toolName: call.toolName,
@@ -183,25 +305,114 @@ export async function runPipeline(
 			handoffPath,
 			timestamp: now,
 		});
-		return { block: true, reason };
+		return block(reason);
 	}
+
+	// 1.1. A file this call runs is written by another call in the same message: nothing has
+	//      been able to read it yet, so the agent sends the call again in its next message.
+	if (deps.sameMessage) {
+		deps.appendEntry("decision", {
+			toolName: call.toolName,
+			detail: call.detail,
+			outcome: "sent back (written and run in one message)",
+			reason: deps.sameMessage,
+			timestamp: now,
+		});
+		return { block: true, reason: nextMessageText(deps.sameMessage), cause: deps.sameMessage };
+	}
+
+	// 1.2. Blocklist — a hit is a hard deny. Runs before the browser and trusted-site
+	//      stages, gate-off and reconsider, so stop asking, trusted entries and `off` never loosen it.
+	if (deps.blocklist) {
+		const b = await deps.blocklist(call);
+		if (b.kind === "block") {
+			return refuse("denied (blocklist)", b.reason);
+		}
+	}
+
+	// 1.25. Browser stage — for a browser tool it takes the place of the site stage.
+	let siteSettled = false;
+	if (deps.browser) {
+		const b = await deps.browser(call);
+		if (b.kind === "block") {
+			return refuse("denied (browser)", b.reason);
+		}
+		if (b.kind === "allow") return undefined;
+		if (b.kind === "continue") siteSettled = true;
+	}
+
+	// 1.3. Trusted-site check — before gate-off, the judge, and the gate. It decides only
+	//      *where* the call may reach; an allowed host still flows on through the judge and gate for
+	//      *what* is sent. Placed before gate-off so an always-deny site blocks even at gate level
+	//      `off`, and before session-allow so a remembered command word never bypasses the where-check.
+	if (deps.siteStage && !siteSettled) {
+		const site = await deps.siteStage(call);
+		if (site.kind === "block") {
+			return refuse("denied (untrusted site)", site.reason);
+		}
+	}
+
+	// 1.4. A codemode script that is only calls checked on their own.
+	if (deps.checkedInside) return undefined;
 
 	// 1.5. Gate off — the session gate level is `off`: skip the judge and the gate and
 	//      approve this change call. Hard denies above still ran; only they remain at this level. A
 	//      `pi-guru:decision` entry with outcome `auto-approved (gate off)` keeps scrollback honest
 	//      about what ran.
+	if (deps.gateOff && deps.needsPerson) {
+		const reason = `pi-guru: only the person can approve this, and asking is off: it ${deps.needsPerson}. They can run it themselves, or turn asking back on with /gate level ask`;
+		deps.appendEntry("decision", {
+			toolName: call.toolName,
+			detail: call.detail,
+			outcome: "denied (needs the person)",
+			reason,
+			timestamp: now,
+		});
+		return block(reason);
+	}
 	if (deps.gateOff) {
+		let passNote: string | undefined;
+		if (deps.reconsider) {
+			const r = await deps.reconsider(call);
+			for (const rec of r.records) {
+				deps.appendEntry("decision", {
+					toolName: call.toolName,
+					detail: call.detail,
+					outcome: rec.outcome,
+					reason: rec.reason,
+					timestamp: now,
+				});
+			}
+			if (r.action === "block") {
+				const reason = r.agentText ?? blockedReason("pi-guru: sent back to the agent", "ask");
+				return { block: true, reason, cause: r.records.at(-1)?.reason ?? reason };
+			}
+			if (r.action === "allow") return undefined;
+			passNote = r.passNote;
+		}
 		deps.appendEntry("decision", {
 			toolName: call.toolName,
 			detail: call.detail,
 			outcome: "auto-approved (gate off)",
+			...(passNote ? { reason: passNote } : {}),
 			timestamp: now,
 		});
 		return undefined;
 	}
 
-	// 2. Session allow — a remembered approval passes silently.
-	if (matchesAllow(call, deps.allows, deps.cwd)) {
+	// 2. Session allow — a remembered approval passes without asking, and says so in scrollback. It never
+	//    outranks a high floor.
+	if (
+		!deps.flooredHigh &&
+		!deps.skipSessionAllow &&
+		matchesAllow(call, deps.allows, protect, deps.runsFiles)
+	) {
+		deps.appendEntry("decision", {
+			toolName: call.toolName,
+			detail: call.detail,
+			outcome: "passed (approved for this session)",
+			timestamp: now,
+		});
 		return undefined;
 	}
 
@@ -229,7 +440,8 @@ export async function runPipeline(
 	//    so the stop is never silent; when the judge ran (auto mode) its verdict/failure rides
 	//    along so the note says why.
 	if (!deps.hasUI) {
-		const reason = header ? `${NO_UI_REASON}\n\n${header}` : NO_UI_REASON;
+		const cause = deps.noPersonReason ?? NO_UI_REASON;
+		const reason = header ? `${cause}\n\n${header}` : cause;
 		const attempted = redactSecrets(call.detail);
 		const handoffPath = deps.writeHandoff({
 			toolName: call.toolName,
@@ -244,18 +456,24 @@ export async function runPipeline(
 			handoffPath,
 			timestamp: now,
 		});
-		return { block: true, reason, terminate: true };
+		return { ...block(reason, "stop"), terminate: true };
 	}
 
 	// 5. Gate — ask a person, showing the judge's verdict in the header when present.
-	const result = await deps.gate({ title: call.title, detail: call.detail, header });
+	const result = await deps.gate({
+		title: call.title,
+		detail: (call.full ?? call.detail) + (call.runs ? `\n\n${call.runs}` : ""),
+		header,
+	});
 	// The person changed the session gate level from the second menu: apply it and
 	// re-evaluate this same call under the new level through the pipeline — an auto level judges it,
 	// off approves it. A `null` from `applyGateLevel` (the change did not take effect) re-runs under
 	// the current deps, presenting the gate again.
 	if (result.decision === "change-level") {
 		const nextDeps = deps.applyGateLevel?.(result.level) ?? null;
-		return runPipeline(call, nextDeps ?? deps);
+		// The browser questions were answered a moment ago, about this very call, so they are not asked again.
+		const settled = siteSettled ? { browser: async () => ({ kind: "continue" }) as const } : {};
+		return runPipeline(call, { ...(nextDeps ?? deps), ...settled });
 	}
 	if (result.decision === "deny") {
 		deps.appendEntry("decision", {
@@ -265,10 +483,10 @@ export async function runPipeline(
 			reason: result.reason,
 			timestamp: now,
 		});
-		return { block: true, reason: result.reason };
+		return block(result.reason);
 	}
 	if (result.decision === "approve-session") {
-		remember(call, deps.allows, deps.cwd);
+		remember(call, deps.allows, protect, deps.runsFiles);
 		deps.appendEntry("decision", {
 			toolName: call.toolName,
 			detail: call.detail,
@@ -286,15 +504,25 @@ export async function runPipeline(
 	return undefined;
 }
 
-function matchesAllow(call: NormalizedCall, allows: SessionAllows, cwd: string): boolean {
-	if (call.kind === "bash" && call.words) return allows.matchesBash(call.words);
+function matchesAllow(
+	call: NormalizedCall,
+	allows: SessionAllows,
+	ctx: ProtectContext,
+	files?: readonly string[],
+): boolean {
+	if (call.kind === "bash" && call.command) return allows.matchesBash(call.command, ctx, files);
 	if ((call.kind === "write" || call.kind === "edit") && call.filePath)
-		return allows.matchesPath(call.filePath, cwd);
+		return allows.matchesPath(call.filePath, ctx.cwd);
 	return false;
 }
 
-function remember(call: NormalizedCall, allows: SessionAllows, cwd: string): void {
-	if (call.kind === "bash" && call.words) allows.allowBash(call.words);
+function remember(
+	call: NormalizedCall,
+	allows: SessionAllows,
+	ctx: ProtectContext,
+	files?: readonly string[],
+): void {
+	if (call.kind === "bash" && call.command) allows.allowBash(call.command, ctx, files);
 	else if ((call.kind === "write" || call.kind === "edit") && call.filePath)
-		allows.allowPathDir(call.filePath, cwd);
+		allows.allowPathDir(call.filePath, ctx.cwd);
 }

@@ -3,11 +3,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+	addBlocklistOverride,
+	addSiteToConfig,
+	defaultBlocklistConfig,
+	defaultBrowserConfig,
 	loadConfigFile,
 	loadEffectiveConfig,
 	mergeConfigs,
 	type PiGuruConfig,
 	parseConfig,
+	parseProjectConfig,
 	setJudgeInConfig,
 	setLevelInConfig,
 } from "../src/config.ts";
@@ -21,8 +26,13 @@ describe("parseConfig", () => {
 			judgeMode: "auto",
 			judgeThreshold: "medium",
 			judgeLayout: "current",
-			judgePrompt: "v1",
+			judgePrompt: "v5",
 			judgeFacts: true,
+			trustedSites: [],
+			deniedSites: [],
+			reconsiderLevel: "high",
+			blocklist: defaultBlocklistConfig(),
+			browser: defaultBrowserConfig(),
 		});
 		expect(parseConfig({ readOnlyTools: "nope", hardDeny: 3 })).toEqual({
 			readOnlyTools: [],
@@ -31,8 +41,13 @@ describe("parseConfig", () => {
 			judgeMode: "auto",
 			judgeThreshold: "medium",
 			judgeLayout: "current",
-			judgePrompt: "v1",
+			judgePrompt: "v5",
 			judgeFacts: true,
+			trustedSites: [],
+			deniedSites: [],
+			reconsiderLevel: "high",
+			blocklist: defaultBlocklistConfig(),
+			browser: defaultBrowserConfig(),
 		});
 	});
 
@@ -44,8 +59,13 @@ describe("parseConfig", () => {
 			judgeMode: "auto",
 			judgeThreshold: "medium",
 			judgeLayout: "current",
-			judgePrompt: "v1",
+			judgePrompt: "v5",
 			judgeFacts: true,
+			trustedSites: [],
+			deniedSites: [],
+			reconsiderLevel: "high",
+			blocklist: defaultBlocklistConfig(),
+			browser: defaultBrowserConfig(),
 		});
 	});
 	it("reads a valid level and ignores an invalid one", () => {
@@ -62,10 +82,10 @@ describe("parseConfig", () => {
 			judgeThreshold: "medium",
 		});
 	});
-	it("defaults judgePrompt to v1, reads v2, and ignores an unknown version", () => {
-		expect(parseConfig({}).judgePrompt).toBe("v1");
+	it("defaults judgePrompt to v5, reads v2, and ignores an unknown version", () => {
+		expect(parseConfig({}).judgePrompt).toBe("v5");
 		expect(parseConfig({ judgePrompt: "v2" }).judgePrompt).toBe("v2");
-		expect(parseConfig({ judgePrompt: "v9" }).judgePrompt).toBe("v1");
+		expect(parseConfig({ judgePrompt: "v9" }).judgePrompt).toBe("v5");
 	});
 });
 
@@ -79,6 +99,11 @@ describe("mergeConfigs — tighten only", () => {
 		judgeLayout: "current",
 		judgePrompt: "v1",
 		judgeFacts: true,
+		trustedSites: [],
+		deniedSites: [],
+		reconsiderLevel: "high",
+		blocklist: defaultBlocklistConfig(),
+		browser: defaultBrowserConfig(),
 		...over,
 	});
 
@@ -241,8 +266,13 @@ describe("loadConfigFile / loadEffectiveConfig", () => {
 			judgeMode: "auto",
 			judgeThreshold: "medium",
 			judgeLayout: "current",
-			judgePrompt: "v1",
+			judgePrompt: "v5",
 			judgeFacts: true,
+			trustedSites: [],
+			deniedSites: [],
+			reconsiderLevel: "high",
+			blocklist: defaultBlocklistConfig(),
+			browser: defaultBrowserConfig(),
 		});
 	});
 
@@ -254,6 +284,44 @@ describe("loadConfigFile / loadEffectiveConfig", () => {
 		const eff = loadEffectiveConfig(g, p, true);
 		expect(eff.judgeMode).toBe("advise");
 		expect(eff.judgeThreshold).toBe("low");
+	});
+});
+
+describe("trusted / denied sites", () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-guru-sites-"));
+
+	it("parses trustedSites and deniedSites, keeping only strings", () => {
+		const c = parseConfig({ trustedSites: ["github.com", 1, "*.example.com"], deniedSites: ["bad.example"] });
+		expect(c.trustedSites).toEqual(["github.com", "*.example.com"]);
+		expect(c.deniedSites).toEqual(["bad.example"]);
+	});
+
+	it("a project may add denied sites (union) but not trusted sites", () => {
+		const g = join(dir, "g.json");
+		const p = join(dir, "p.json");
+		writeFileSync(g, JSON.stringify({ trustedSites: ["g.example"], deniedSites: ["bad-g.example"] }));
+		writeFileSync(p, JSON.stringify({ trustedSites: ["sneaky.example"], deniedSites: ["bad-p.example"] }));
+		const eff = loadEffectiveConfig(g, p, true);
+		expect(eff.trustedSites).toEqual(["g.example"]); // project's trusted entry is ignored
+		expect(eff.deniedSites.sort()).toEqual(["bad-g.example", "bad-p.example"]);
+	});
+
+	it("addSiteToConfig appends and de-dups, preserving other fields", () => {
+		const path = join(dir, "add.json");
+		writeFileSync(path, JSON.stringify({ level: "technical" }));
+		addSiteToConfig(path, "trustedSites", "GitHub.com");
+		addSiteToConfig(path, "trustedSites", "github.com"); // dup (lowercased)
+		addSiteToConfig(path, "deniedSites", "bad.example");
+		const c = loadConfigFile(path);
+		expect(c?.trustedSites).toEqual(["github.com"]);
+		expect(c?.deniedSites).toEqual(["bad.example"]);
+		expect(c?.level).toBe("technical");
+	});
+
+	it("addSiteToConfig creates the file when absent", () => {
+		const path = join(dir, "fresh.json");
+		addSiteToConfig(path, "deniedSites", "x.example");
+		expect(loadConfigFile(path)?.deniedSites).toEqual(["x.example"]);
 	});
 });
 
@@ -300,5 +368,83 @@ describe("setJudgeInConfig", () => {
 			judgeMode: "advise",
 			judgeThreshold: "low",
 		});
+	});
+});
+
+describe("reconsiderLevel", () => {
+	it("defaults to high and accepts high, medium and off", () => {
+		expect(parseConfig({}).reconsiderLevel).toBe("high");
+		expect(parseConfig({ reconsiderLevel: "medium" }).reconsiderLevel).toBe("medium");
+		expect(parseConfig({ reconsiderLevel: "off" }).reconsiderLevel).toBe("off");
+		expect(parseConfig({ reconsiderLevel: "low" }).reconsiderLevel).toBe("high");
+	});
+
+	it("is global-only: a project config cannot change it", () => {
+		const global = parseConfig({ reconsiderLevel: "medium" });
+		const merged = mergeConfigs(global, parseProjectConfig({ reconsiderLevel: "off" }));
+		expect(merged.reconsiderLevel).toBe("medium");
+	});
+});
+
+describe("blocklist and browser config", () => {
+	it("defaults: blocklist on, the three default feeds, daily refresh, no overrides; browser defaults", () => {
+		const c = parseConfig({});
+		expect(c.blocklist.enabled).toBe(true);
+		expect(c.blocklist.feeds.map((f) => f.name)).toEqual(["phishing-army", "hagezi-tif", "urlhaus"]);
+		expect(c.blocklist.refreshHours).toBe(24);
+		expect(c.blocklist.overrides).toEqual([]);
+		expect(c.browser.navigateTools).toContain("*browser_navigate");
+		expect(c.browser.searchEngines).toContain("duckduckgo.com");
+	});
+
+	it("reads configured feeds, dropping malformed entries, and other keys", () => {
+		const c = parseConfig({
+			blocklist: {
+				enabled: false,
+				refreshHours: 6,
+				overrides: ["Ok.Example"],
+				feeds: [
+					{ name: "mine", url: "https://feeds.test/x.txt", format: "urls" },
+					{ name: "bad", url: "https://feeds.test/y.txt", format: "csv" },
+					{ url: "https://feeds.test/z.txt", format: "domains" },
+					{ name: "off", url: "https://feeds.test/o.txt", format: "domains", enabled: false },
+				],
+			},
+			browser: { writeTools: ["my_type"], searchEngines: ["search.example"] },
+		});
+		expect(c.blocklist).toEqual({
+			enabled: false,
+			refreshHours: 6,
+			overrides: ["ok.example"],
+			feeds: [
+				{ name: "mine", url: "https://feeds.test/x.txt", format: "urls" },
+				{ name: "off", url: "https://feeds.test/o.txt", format: "domains", enabled: false },
+			],
+		});
+		expect(c.browser.writeTools).toEqual(["my_type"]);
+		expect(c.browser.searchEngines).toEqual(["search.example"]);
+		expect(c.browser.navigateTools).toContain("*browser_navigate");
+	});
+
+	it("a project config cannot change the blocklist or browser settings", () => {
+		const g = parseConfig({});
+		const p = parseProjectConfig({
+			blocklist: { enabled: false, overrides: ["x.example"] },
+			browser: { readTools: ["*"] },
+		});
+		const m = mergeConfigs(g, p);
+		expect(m.blocklist).toEqual(g.blocklist);
+		expect(m.browser).toEqual(g.browser);
+	});
+
+	it("addBlocklistOverride persists a normalized host, preserving other fields", () => {
+		const d = mkdtempSync(join(tmpdir(), "pi-guru-cfg-"));
+		const path = join(d, "pi-guru.json");
+		writeFileSync(path, JSON.stringify({ level: "technical", blocklist: { refreshHours: 6 } }));
+		addBlocklistOverride(path, "Bad.Example");
+		addBlocklistOverride(path, "bad.example");
+		const raw = JSON.parse(readFileSync(path, "utf8"));
+		expect(raw.level).toBe("technical");
+		expect(raw.blocklist).toEqual({ refreshHours: 6, overrides: ["bad.example"] });
 	});
 });

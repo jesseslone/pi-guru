@@ -15,12 +15,24 @@
 
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DynamicBorder, getMarkdownTheme } from "@earendil-works/pi-coding-agent";
-import { Container, Markdown, type SelectItem, SelectList, Text } from "@earendil-works/pi-tui";
+import { Container, Markdown, type SelectItem, type SelectList, Text } from "@earendil-works/pi-tui";
+import { agentText, dialogText, ownText, PartsView, type TextPart } from "./agent-text.ts";
 import type { ExplainStep } from "./explain.ts";
 import type { GateLevel } from "./gate-level.ts";
 import type { SpokenLevel } from "./levels.ts";
+import { menuSelectList } from "./menu.ts";
+import { presentPager } from "./pager.ts";
+import { type Preview, type PreviewLimits, previewText } from "./preview.ts";
+import { visible } from "./visible.ts";
 
-export type GateChoice = "explain" | "approve" | "approve-session" | "deny" | "deny-reason" | "change-level";
+export type GateChoice =
+	| "explain"
+	| "view"
+	| "approve"
+	| "approve-session"
+	| "deny"
+	| "deny-reason"
+	| "change-level";
 
 export interface GateItem {
 	value: GateChoice;
@@ -38,7 +50,7 @@ export type Explainer = () => Promise<ExplainStep>;
 export interface GateRequest {
 	/** e.g. "Run this command?" or "Write this file?" */
 	title: string;
-	/** The command, or the path plus a short diff/content preview. */
+	/** The whole call (`wholeCall`); the gate shortens a long one, says so, and offers the rest. */
 	detail: string;
 	/** Judge verdict slot: rendered above the explanation when present. */
 	header?: string;
@@ -76,6 +88,15 @@ const CHANGE_LEVEL_ITEM: GateItem = {
 	description: "Let the judge approve, or stop asking, this session",
 };
 
+/** How much of a call the gate shows before it offers "View the whole call". */
+const GATE_LIMITS: PreviewLimits = { headLines: 14, tailLines: 6, headChars: 1200, tailChars: 500 };
+
+/** Offered only when the gate is not showing the whole call; never the default. */
+function viewItem(hidden: NonNullable<Preview["hidden"]>): GateItem {
+	const lines = `${hidden.totalLines.toLocaleString("en-US")} ${hidden.totalLines === 1 ? "line" : "lines"}`;
+	return { value: "view", label: "View the whole call", description: `Read all ${lines}, then decide` };
+}
+
 /**
  * The gate choices. With `explain` true, Explain is prepended as the first choice (issue
  * #2); otherwise the four base choices stand, with Approve first. With `changeLevel`
@@ -111,14 +132,30 @@ export async function presentGate(
 	request: GateRequest,
 	opts: GateOptions = {},
 ): Promise<GateResult> {
+	const whole = visibleRequest(request);
+	const { ends, hidden } = previewText(whole.detail, GATE_LIMITS);
 	const items = gateItems(Boolean(opts.explainer), opts.startLevel, true);
+	if (hidden) items.splice(opts.explainer ? 1 : 0, 0, viewItem(hidden));
+	const all = [agentText(whole.detail)];
+	const shown: ShownRequest = {
+		...whole,
+		parts: ends ? [agentText(ends.head), ownText(ends.note), agentText(ends.tail)] : all,
+	};
+	// Kept here so the explanation survives a visit to the whole call or the second menu.
+	const state: GateState = { explanation: null };
 	// Loop so the second menu's "Back"/cancel — and an unconfirmed "stop asking" — return to the
 	// gate rather than deciding the call.
 	while (true) {
 		const choice =
 			ctx.mode === "tui"
-				? await presentCustom(ctx, request, items, opts.explainer)
-				: await presentSelect(ctx, request, items, opts.explainer);
+				? await presentCustom(ctx, shown, items, state, opts.explainer)
+				: await presentSelect(ctx, shown, items, state, opts.explainer);
+		if (choice === "view") {
+			if (ctx.mode === "tui") await presentPager(ctx.ui, "The whole call", whole.detail);
+			// Elsewhere there is no pager to open: show the whole call in the dialog from here on.
+			else shown.parts = all;
+			continue;
+		}
 		if (choice !== "change-level") return interpret(ctx, choice);
 
 		const level = await presentLevelMenu(ctx, opts.gateLevel ?? "ask");
@@ -126,6 +163,25 @@ export async function presentGate(
 		if (level === "off" && !(await confirmStopAsking(ctx))) continue; // off needs the typed phrase
 		return { decision: "change-level", level };
 	}
+}
+
+/** The request as the gate shows it, with its parts marked by who wrote them. */
+interface ShownRequest extends GateRequest {
+	parts: TextPart[];
+}
+
+/** What stays on the gate between one showing and the next. */
+interface GateState {
+	explanation: { markdown: string; level: SpokenLevel } | null;
+}
+
+/** The request with hidden characters written out, so what the person reads is what is there . */
+function visibleRequest(request: GateRequest): GateRequest {
+	return {
+		title: visible(request.title),
+		detail: visible(request.detail),
+		header: request.header === undefined ? undefined : visible(request.header),
+	};
 }
 
 /** The second menu's items, marking the current session level. */
@@ -161,7 +217,7 @@ async function presentLevelMenu(
 	}
 	const selectItems: SelectItem[] = items.map((it) => ({ value: it.value, label: it.label }));
 	const result = await ctx.ui.custom<GateLevel | "back">((tui, theme, _kb, done) => {
-		const list = new SelectList(selectItems, Math.min(selectItems.length, 10), {
+		const list = menuSelectList(selectItems, {
 			selectedPrefix: (t) => theme.fg("accent", t),
 			selectedText: (t) => theme.fg("accent", t),
 			description: (t) => theme.fg("muted", t),
@@ -200,8 +256,9 @@ export async function confirmStopAsking(ctx: GateContext): Promise<boolean> {
 /** TUI path: a re-rendering component with the Explain loop and a preselected default. */
 async function presentCustom(
 	ctx: GateContext,
-	request: GateRequest,
+	request: ShownRequest,
 	items: GateItem[],
+	state: GateState,
 	explainer?: Explainer,
 ): Promise<GateChoice> {
 	const selectItems: SelectItem[] = items.map((it) => ({
@@ -211,7 +268,6 @@ async function presentCustom(
 	}));
 	const result = await ctx.ui.custom<GateChoice>((tui, theme, _kb, done) => {
 		const mdTheme = getMarkdownTheme();
-		let explanation: { markdown: string; level: SpokenLevel } | null = null;
 		let busy = false;
 		let container = new Container();
 
@@ -227,7 +283,7 @@ async function presentCustom(
 			const step = await explainer();
 			busy = false;
 			if (step.ok) {
-				explanation = { markdown: step.markdown, level: step.level };
+				state.explanation = { markdown: visible(step.markdown), level: step.level };
 			} else {
 				ctx.ui.notify(`pi-guru: Explain unavailable (${step.message})`, "warning");
 			}
@@ -240,20 +296,20 @@ async function presentCustom(
 			next.addChild(new DynamicBorder((s: string) => theme.fg("accent", s)));
 			if (request.header) next.addChild(new Text(theme.fg("warning", request.header), 1, 0));
 			next.addChild(new Text(theme.fg("accent", theme.bold(request.title)), 1, 0));
-			next.addChild(new Text(theme.fg("muted", request.detail), 1, 0));
-			if (explanation) {
-				next.addChild(new Text(theme.fg("dim", `Explanation (${explanation.level}):`), 1, 0));
-				next.addChild(new Markdown(explanation.markdown, 1, 0, mdTheme));
+			next.addChild(new PartsView(request.parts, (t) => theme.fg("muted", t)));
+			if (state.explanation) {
+				next.addChild(new Text(theme.fg("dim", `Explanation (${state.explanation.level}):`), 1, 0));
+				next.addChild(new Markdown(state.explanation.markdown, 1, 0, mdTheme));
 			}
 			if (busy) next.addChild(new Text(theme.fg("dim", "Explaining…"), 1, 0));
-			const list = new SelectList(selectItems, Math.min(selectItems.length, 10), {
+			const list = menuSelectList(selectItems, {
 				selectedPrefix: (t) => theme.fg("accent", t),
 				selectedText: (t) => theme.fg("accent", t),
 				description: (t) => theme.fg("muted", t),
 				scrollInfo: (t) => theme.fg("dim", t),
 				noMatch: (t) => theme.fg("warning", t),
 			});
-			list.setSelectedIndex(defaultIndex(items, explanation !== null));
+			list.setSelectedIndex(defaultIndex(items, state.explanation !== null));
 			list.onSelect = (item) => onSelect(item.value as GateChoice);
 			list.onCancel = () => done("deny"); // cancel = deny (fail-safe)
 			next.addChild(list);
@@ -280,19 +336,20 @@ async function presentCustom(
 /** Fallback path: a `ctx.ui.select` loop; explanations are shown in the dialog text. */
 async function presentSelect(
 	ctx: GateContext,
-	request: GateRequest,
+	request: ShownRequest,
 	items: GateItem[],
+	state: GateState,
 	explainer?: Explainer,
 ): Promise<GateChoice> {
 	const labels = items.map((it) => it.label);
-	let explanation: string | null = null;
 	while (true) {
+		const { explanation } = state;
 		const parts = [
 			request.title,
 			"",
 			...(request.header ? [request.header, ""] : []),
-			...(explanation ? [explanation, ""] : []),
-			`  ${request.detail}`,
+			...(explanation ? [`Explanation (${explanation.level}):\n${explanation.markdown}`, ""] : []),
+			dialogText(request.parts),
 		];
 		const picked = await ctx.ui.select(parts.join("\n"), labels);
 		if (picked === undefined) return "deny"; // cancel/timeout = deny (fail-safe)
@@ -300,7 +357,7 @@ async function presentSelect(
 		if (value !== "explain") return value;
 		if (!explainer) return "deny";
 		const step = await explainer();
-		if (step.ok) explanation = `Explanation (${step.level}):\n${step.markdown}`;
+		if (step.ok) state.explanation = { markdown: visible(step.markdown), level: step.level };
 		else ctx.ui.notify(`pi-guru: Explain unavailable (${step.message})`, "warning");
 	}
 }
