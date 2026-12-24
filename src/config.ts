@@ -77,6 +77,11 @@ export interface PiGuruConfig {
 	 */
 	reconsiderLevel: ReconsiderLevel;
 	/**
+	 * With no one watching, how many of the last fifty rated calls may come back medium or high
+	 * before every further change is held. Global-only: a repository may not raise it.
+	 */
+	unattendedRiskyLimit: number;
+	/**
 	 * The malicious-site blocklist. Global-only: a repository may not turn it off, add a
 	 * feed (that would make pi fetch a URL the repo chose), or override a hit.
 	 */
@@ -168,6 +173,7 @@ interface RawConfig {
 	trustedSites?: unknown;
 	deniedSites?: unknown;
 	reconsiderLevel?: unknown;
+	unattendedRiskyLimit?: unknown;
 	blocklist?: unknown;
 	browser?: unknown;
 }
@@ -182,6 +188,8 @@ interface RawConfig {
  */
 export const DEFAULT_JUDGE_MODE: JudgeMode = "auto";
 export const DEFAULT_JUDGE_THRESHOLD: Threshold = "medium";
+/** Risky ratings an unattended run may collect before it is held. */
+export const DEFAULT_UNATTENDED_RISKY_LIMIT = 3;
 /** The layout production has always sent; the alternatives are a benchmark opt-in. */
 export const DEFAULT_JUDGE_LAYOUT: JudgeLayout = "current";
 /** The judge prompt version production sends unless config names another. */
@@ -198,6 +206,7 @@ const STRICTEST: PiGuruConfig = {
 	judgeMode: "advise",
 	judgeThreshold: "low",
 	reconsiderLevel: "medium",
+	unattendedRiskyLimit: 1,
 };
 
 function isJudgeMode(v: unknown): v is JudgeMode {
@@ -206,6 +215,10 @@ function isJudgeMode(v: unknown): v is JudgeMode {
 
 function isThreshold(v: unknown): v is Threshold {
 	return v === "low" || v === "medium";
+}
+
+function isLimit(v: unknown): v is number {
+	return typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= 50;
 }
 
 function isJudgeLayout(v: unknown): v is JudgeLayout {
@@ -227,6 +240,9 @@ export function parseConfig(raw: unknown): PiGuruConfig {
 		trustedSites: siteList(r.trustedSites, "trustedSites"),
 		deniedSites: siteList(r.deniedSites, "deniedSites"),
 		reconsiderLevel: isReconsiderLevel(r.reconsiderLevel) ? r.reconsiderLevel : DEFAULT_RECONSIDER_LEVEL,
+		unattendedRiskyLimit: isLimit(r.unattendedRiskyLimit)
+			? r.unattendedRiskyLimit
+			: DEFAULT_UNATTENDED_RISKY_LIMIT,
 		blocklist: parseBlocklist(r.blocklist),
 		browser: parseBrowser(r.browser),
 	};
@@ -344,6 +360,7 @@ export function mergeConfigs(global: PiGuruConfig, project: Partial<PiGuruConfig
 		deniedSites: [...new Set([...global.deniedSites, ...(project.deniedSites ?? [])])],
 		// Reconsider is the person's choice under "Stop asking", not a repo policy.
 		reconsiderLevel: global.reconsiderLevel,
+		unattendedRiskyLimit: global.unattendedRiskyLimit,
 		// The blocklist and browser settings are global-only.
 		blocklist: global.blocklist,
 		browser: global.browser,
@@ -395,7 +412,7 @@ const lastGood = new Map<string, Record<string, unknown>>();
 /** Values that are present but not recognised, with the strict value each is read as. */
 function strictValues(raw: Record<string, unknown>, path: string, onProblem: (text: string) => void) {
 	const fixed: Record<string, unknown> = { ...raw };
-	const check = (key: string, known: (v: unknown) => boolean, strict: string): void => {
+	const check = (key: string, known: (v: unknown) => boolean, strict: string | number): void => {
 		if (typeof raw[key] === "string") fixed[key] = (raw[key] as string).trim().toLowerCase();
 		if (raw[key] === undefined || known(fixed[key])) return;
 		fixed[key] = strict;
@@ -404,6 +421,7 @@ function strictValues(raw: Record<string, unknown>, path: string, onProblem: (te
 	check("judgeMode", isJudgeMode, STRICTEST.judgeMode);
 	check("judgeThreshold", isThreshold, STRICTEST.judgeThreshold);
 	check("reconsiderLevel", isReconsiderLevel, STRICTEST.reconsiderLevel);
+	check("unattendedRiskyLimit", isLimit, STRICTEST.unattendedRiskyLimit);
 	if (raw.hardDeny !== undefined && !Array.isArray(raw.hardDeny))
 		onProblem(`pi-guru: ${path}: "hardDeny" must be a list, so none of it is in force`);
 	for (const rule of asStringArray(raw.hardDeny))

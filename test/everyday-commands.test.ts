@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { assess } from "../src/assess/index.ts";
+import { fromDisk } from "../src/disk-path.ts";
 import { buildRules, hardDenyBash } from "../src/hard-deny.ts";
 import { normalizeBash } from "../src/normalize.ts";
 
@@ -18,7 +19,7 @@ writeFileSync(
 	join(cwd, "package.json"),
 	JSON.stringify({ scripts: { build: "tsc -p .", test: "vitest run" } }),
 );
-const ctx = { cwd, home, tmp: "/tmp" };
+const ctx = { cwd: fromDisk(cwd), home: fromDisk(home), tmp: "/tmp" };
 
 const EVERYDAY = [
 	"git status",

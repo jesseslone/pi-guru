@@ -4,7 +4,10 @@
  * than a failure, so `dist/$name` still has a known folder while `$name` alone does not.
  */
 
-import { basename } from "node:path";
+import { posix } from "node:path";
+import { fromDisk, onWindows } from "../disk-path.ts";
+
+const { basename } = posix;
 
 /** Any text, possibly with slashes in it. */
 export const UNKNOWN = "\u0000";
@@ -61,7 +64,8 @@ export function trimNewlines(v: string): string {
 /** A command's name without its folder, in lower case; GNU tools as Homebrew names them (`grm`) are the tool. */
 export function baseName(path: string): string {
 	if (path === "") return "";
-	const name = basename(path).toLowerCase();
+	let name = basename(path).toLowerCase();
+	if (onWindows()) name = name.slice(name.lastIndexOf("\\") + 1).replace(/(?<=.)\.(?:exe|cmd|bat|com)$/, "");
 	return name[0] === "g" && GNU.has(name.slice(1)) ? name.slice(1) : name;
 }
 
@@ -190,7 +194,7 @@ export function strip(value: string, op: string, pattern: string): string {
 /** Resolve a path word against each folder: `~`, `.`, `..` and `//`, keeping markers. */
 export function resolveIn(raw: string, cwds: string[], home: string): string[] {
 	return cwds.map((cwd) => {
-		let p = raw;
+		let p = fromDisk(raw);
 		if (p[0] === "~") {
 			const slash = p.indexOf("/");
 			const user = p.slice(1, slash < 0 ? undefined : slash);

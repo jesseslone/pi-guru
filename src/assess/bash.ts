@@ -11,6 +11,7 @@
  */
 
 import { extractCommandWords } from "../classify.ts";
+import { onDrive } from "../disk-path.ts";
 import { readCommand } from "../picture.ts";
 import { curlSends, onlyHere } from "../scan/tools.ts";
 import { toArg, toValues } from "../shell/argv.ts";
@@ -424,7 +425,7 @@ function lastOperandIsRemote(args: string[]): boolean {
 /** A `[user@]host:path` remote spec — a colon after a host, not a URL scheme and no earlier slash. */
 function isRemoteSpec(token: string): boolean {
 	const colon = token.indexOf(":");
-	if (colon <= 0) return false;
+	if (colon <= 0 || onDrive(token)) return false;
 	const before = token.slice(0, colon);
 	if (before.includes("/")) return false; // a local path like ./a:b or /a:b
 	if (token.slice(colon).startsWith("://")) return false; // a URL

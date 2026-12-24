@@ -6,9 +6,13 @@
  * the seed (see `docs/research/risk-assessors.md`).
  */
 
-import { basename, isAbsolute, posix, resolve } from "node:path";
+import { posix } from "node:path";
+import { fromDisk, onWindows } from "../disk-path.ts";
 import { trimEnd } from "../linear.ts";
+import { joinPath } from "../shell/argv.ts";
 import type { AssessContext } from "./types.ts";
+
+const { basename } = posix;
 
 /**
  * Resolve a raw path token to an absolute path: expand a leading `~` / `$HOME` / `${HOME}` to the
@@ -19,12 +23,12 @@ export function resolvePath(raw: string, ctx: AssessContext): string | undefined
 	if (raw === "") return undefined;
 	// Expand a leading `~`, `$HOME`, or `${HOME}` (each only as a whole first segment) to the home dir.
 	// Regexes, not string literals, so the `${HOME}` form carries no template-placeholder confusion.
-	const p = raw
+	const p = fromDisk(raw)
 		.replace(/^~(?=\/|$)/, ctx.home)
 		.replace(/^\$HOME(?=\/|$)/, ctx.home)
 		.replace(/^\$\{HOME\}(?=\/|$)/, ctx.home);
 	// resolve() normalises `..`/`.` and joins a relative token onto cwd; an absolute token stands.
-	return isAbsolute(p) ? posix.normalize(p) : resolve(ctx.cwd, p);
+	return joinPath(ctx.cwd, p);
 }
 
 /** True when `child` is `parent` or a path beneath it (segment-anchored, so `/etc` ≠ `/etcx`). */
@@ -197,6 +201,8 @@ function extraSystemDirs(home: string): string[] {
  * spool — the write targets the assessor floors at high.
  */
 export function isSystemPath(abs: string, home: string): boolean {
+	if (onWindows() && /^\/[a-z]\/(?:windows|program files(?: \(x86\))?|programdata)(?:\/|$)/i.test(abs))
+		return true;
 	return systemDirs(home).some((dir) => isWithin(abs, dir));
 }
 

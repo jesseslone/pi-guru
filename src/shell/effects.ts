@@ -4,6 +4,7 @@
  */
 
 import { statSync } from "node:fs";
+import { toDisk } from "../disk-path.ts";
 import { toArg, toValues } from "./argv.ts";
 import { codeRunBy, type Run } from "./runs.ts";
 import { SHELLS } from "./shell-args.ts";
@@ -247,8 +248,10 @@ export function targets(c: ShellCommand, home: string): Target[] {
 /** An existing folder, or a path that cannot be looked up yet. */
 function mayBeFolder(path: string): boolean {
 	if (hasMarker(path)) return true;
+	const disk = toDisk(path);
+	if (disk === undefined) return true;
 	try {
-		return statSync(path).isDirectory();
+		return statSync(disk).isDirectory();
 	} catch {
 		return false;
 	}

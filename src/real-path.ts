@@ -4,7 +4,10 @@
  */
 
 import { lstatSync, realpathSync } from "node:fs";
-import { basename, dirname } from "node:path";
+import { posix } from "node:path";
+import { fromDisk, onWindows, toDisk } from "./disk-path.ts";
+
+const { basename, dirname } = posix;
 
 const known = new Map<string, string>();
 
@@ -40,11 +43,16 @@ export const isAutomounted = (path: string): boolean =>
 
 /** Undefined when there is nothing there, or it can't be looked at. */
 function lookUp(path: string): string | undefined {
+	if (path === "/") return path;
+	const disk = toDisk(path);
+	if (disk === undefined) return undefined;
 	try {
-		const stat = lstatSync(path, { throwIfNoEntry: false });
+		const stat = lstatSync(disk, { throwIfNoEntry: false });
 		if (!stat) return undefined;
+		// Windows also knows a folder by a short name (`RUNNER~1`); only the native call gives the full one.
+		const real = onWindows() ? realpathSync.native(disk) : realpathSync(disk);
 		// macOS shows its data volume at / as well; the short name is the one the rules know.
-		return realpathSync(path).replace(/^\/System\/Volumes\/Data(?=\/)/, "");
+		return fromDisk(real).replace(/^\/System\/Volumes\/Data(?=\/)/, "");
 	} catch {
 		return undefined;
 	}

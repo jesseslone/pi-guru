@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { posix } from "node:path";
 import ts from "typescript";
 
 export interface Found {
@@ -10,7 +10,7 @@ export interface Found {
 
 const filesIn = (path: string): string[] =>
 	statSync(path).isDirectory()
-		? readdirSync(path).flatMap((n) => filesIn(join(path, n)))
+		? readdirSync(path).flatMap((n) => filesIn(posix.join(path, n)))
 		: path.endsWith(".ts")
 			? [path]
 			: [];

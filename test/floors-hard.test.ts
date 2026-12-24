@@ -1,4 +1,4 @@
-import { join } from "node:path";
+import { posix } from "node:path";
 import { describe, expect, it } from "vitest";
 import { assess } from "../src/assess/index.ts";
 import { buildRules, hardDenyBash } from "../src/hard-deny.ts";
@@ -7,7 +7,7 @@ import { normalizeBash, normalizeWrite } from "../src/normalize.ts";
 // Every command here is only ever read as a string.
 
 const home = "/Users/zz";
-const cwd = join(home, "code", "proj");
+const cwd = posix.join(home, "code", "proj");
 
 const ctx = { cwd, home, tmp: "/tmp" };
 const floor = (c: string) => assess(normalizeBash(c), ctx).floor;

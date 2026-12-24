@@ -20,6 +20,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { proxiesInUse } from "../network/proxy.ts";
 import { originDomainWildcard } from "./domain.ts";
 import { normalizeHost } from "./normalize.ts";
 import { LOOPBACK_SEEDS } from "./trust.ts";
@@ -51,6 +52,8 @@ export interface SeedProbe {
 	sshConfigHosts(): string[];
 	/** The detected tailnet. */
 	tailnet(): TailnetInfo;
+	/** The proxies pi itself connects through. */
+	proxies?(): string[];
 }
 
 /** One seeded trust pattern and where it came from, for `/sites`. */
@@ -99,6 +102,7 @@ export function collectSeedEntries(probe: SeedProbe): SeedEntry[] {
 	for (const u of safe(probe.registryUrls)) addHostOf(u, "package registry");
 	const provider = tryValue(probe.providerEndpoint);
 	if (provider) addHostOf(provider, "model provider");
+	for (const u of safe(() => probe.proxies?.() ?? [])) addHostOf(u, "network proxy");
 	// A project picks its container names, so one that looks like a domain (`evil.example`) is not trusted.
 	for (const n of safe(probe.dockerNames)) if (/^[\w-]+$/.test(n)) addPattern(n, "Docker");
 	for (const n of safe(probe.etcHostsEntries)) addPattern(n, "/etc/hosts");
@@ -278,6 +282,7 @@ export function defaultSeedProbe(opts: SeedProbeOptions): SeedProbe {
 			}
 			return urls;
 		},
+		proxies: () => proxiesInUse(),
 		providerEndpoint() {
 			return opts.providerEndpoint;
 		},

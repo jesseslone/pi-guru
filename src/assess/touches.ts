@@ -292,6 +292,9 @@ function deleteFacts(
 		"/var/folders",
 		"/private/var/folders",
 		ctx.tmp ?? "/tmp",
+		// On Windows `/tmp` is a folder of the person's own, which the paths above are resolved to.
+		realPath(ctx.tmp ?? "/tmp"),
+		realPath("/tmp"),
 	].map(fold);
 	const inTemp = !holdsHome && names.every((p) => temp.some((root) => p !== root && within(p, root)));
 	facts.push({

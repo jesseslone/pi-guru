@@ -1,12 +1,12 @@
 {
   "name": "pi-guru",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "pi-coding-agent extension for learning what your agent does and trusting it as you go: gate on change calls, Explain at four levels, per-turn narration, and an AI judge",
   "type": "module",
   "license": "MIT",
   "repository": { "type": "git", "url": "git+https://github.com/jesseslone/pi-guru.git" },
   "keywords": ["pi-package", "pi", "pi-coding-agent", "extension", "permissions", "explain"],
-  "files": ["extensions", "src", "README.md", "docs/how-it-decides.md", "LICENSE"],
+  "files": ["extensions", "src", "README.md", "docs/how-it-decides.md", "pi-guru.example.json", "LICENSE"],
   "pi": { "extensions": ["./extensions/pi-guru.ts", "./extensions/pi-guru-bench.ts"] },
   "scripts": {
     "test": "vitest run",

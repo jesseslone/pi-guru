@@ -1,7 +1,8 @@
 /** What a command prints, when that can be known without running it. */
 
 import { existsSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { posix } from "node:path";
+import { toDisk } from "../disk-path.ts";
 import { isAutomounted } from "../real-path.ts";
 import {
 	cap,
@@ -15,6 +16,8 @@ import {
 	words,
 } from "./values.ts";
 import type { ShellCommand, ShellContext } from "./walk.ts";
+
+const { basename, dirname, join } = posix;
 
 const TOKEN_PRINTERS = words("date gdate uname whoami hostname nproc id wc uuidgen arch tput stat");
 const FILTERS = words("grep egrep rg head tail sort uniq tee cat");
@@ -134,6 +137,9 @@ function concat(parts: Values[]): Values {
 /** The repository root above a folder, or the folder itself. */
 function repoRoot(cwd: string): string {
 	if (hasMarker(cwd) || isAutomounted(cwd)) return cwd;
-	for (let d = cwd; d !== dirname(d); d = dirname(d)) if (existsSync(join(d, ".git"))) return d;
+	for (let d = cwd; d !== dirname(d); d = dirname(d)) {
+		const git = toDisk(join(d, ".git"));
+		if (git !== undefined && existsSync(git)) return d;
+	}
 	return cwd;
 }

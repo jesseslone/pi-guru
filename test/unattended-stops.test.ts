@@ -16,16 +16,37 @@ const handoffs = () => {
 };
 
 describe("the circuit breaker", () => {
-	it("names itself and the number of approvals, and does not say to turn on what is on", async () => {
+	const risk = (action: string) => (action.includes("rm -rf") ? "medium" : "low");
+	const run = async (command: string) => (await h.call("bash", { command })).blocked;
+
+	it("a long run of low-risk changes is never stopped", async () => {
 		h = harness({ ui: false });
-		for (let i = 0; i < 10; i++) expect((await h.call("bash", { command: "npm test" })).blocked).toBe(false);
-		const r = await h.call("bash", { command: "git status" });
-		expect(r.blocked).toBe(true);
-		for (const text of [r.reason, handoffs()[0]]) {
-			expect(text).toMatch(/circuit breaker/);
-			expect(text).toMatch(/approved 10 of the last 10 calls it rated/);
-			expect(text).not.toMatch(/turn on|auto mode/);
+		for (let i = 0; i < 60; i++) expect(await run("npm test")).toBe(false);
+		expect(handoffs()).toEqual([]);
+	});
+	it("after three risky calls every change is held, and it says why", async () => {
+		h = harness({ ui: false, risk });
+		for (let i = 0; i < 3; i++) {
+			expect(await run("rm -rf build")).toBe(true);
+			if (i < 2) expect(await run("npm test")).toBe(false);
 		}
+		const r = await h.call("bash", { command: "npm test" });
+		expect(r.blocked).toBe(true);
+		expect(r.judged).toBe(0);
+		expect(r.reason).toMatch(/circuit breaker/);
+		expect(r.reason).toMatch(/rated 3 of the last 5 calls medium or high risk/);
+		expect(r.reason).not.toMatch(/turn on|auto mode/);
+		expect(handoffs().some((t) => /circuit breaker/.test(t))).toBe(true);
+	});
+	it("unattendedRiskyLimit in the config changes the number", async () => {
+		h = harness({ ui: false, risk, config: { unattendedRiskyLimit: 1 } });
+		await run("rm -rf build");
+		expect(await run("npm test")).toBe(true);
+	});
+	it("does not hold anything when a person is there", async () => {
+		h = harness({ risk, answer: "Deny" });
+		for (let i = 0; i < 5; i++) await run("rm -rf build");
+		expect(await run("npm test")).toBe(false);
 	});
 	it("a call the judge itself did not approve says that, not to turn auto mode on", async () => {
 		h = harness({ ui: false, risk: "medium" });
@@ -53,7 +74,7 @@ describe("a refusal by the site, browser or blocklist check", () => {
 		expect(r.blocked).toBe(true);
 		expect(handoffs()).toHaveLength(1);
 		expect(handoffs()[0]).toMatch(why);
-		expect(h.notes.at(-1)?.data.handoffPath).toContain(".pi/handoffs");
+		expect(h.notes.at(-1)?.data.handoffPath).toMatch(/\.pi[\\/]handoffs/);
 	});
 	it("holds no secret from the call", async () => {
 		h = harness({ ui: false });

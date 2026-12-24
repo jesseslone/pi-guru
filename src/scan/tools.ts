@@ -5,6 +5,7 @@
  * searched for full URLs, and {@link LOCAL} lists the ones whose URLs are only text.
  */
 
+import { onDrive } from "../disk-path.ts";
 import { upTo } from "../linear.ts";
 import { type Arg, arg, isOpaque, toArg, toText } from "../shell/argv.ts";
 import { type FlagSpec, type Flags, has, readFlags, valuesOf } from "../shell/flags.ts";
@@ -54,7 +55,7 @@ function remotePath(a: Arg, tool: string, out: Report): void {
 		out.target(a, tool);
 		return;
 	}
-	if (/^[./~]/.test(t)) return;
+	if (/^[./~]/.test(t) || onDrive(t) || t.startsWith("\\\\")) return;
 	const colon = t.startsWith("[") || t.includes("@[") ? t.indexOf(":", t.indexOf("]")) : t.indexOf(":");
 	const slash = t.indexOf("/");
 	if (colon > 0 && (slash === -1 || colon < slash)) {
@@ -290,7 +291,7 @@ const scp: Tool = (args, out) => {
 	for (const v of valuesOf(f, "S")) out.shell(v.text);
 	for (const o of f.operands) remotePath(o, "scp", out);
 	const to = f.operands.at(-1);
-	if (f.operands.length > 1 && to && !to.text.includes(":")) out.wrote(to.text);
+	if (f.operands.length > 1 && to && (!to.text.includes(":") || onDrive(to.text))) out.wrote(to.text);
 };
 
 const sftp: Tool = (args, out) => {
@@ -312,7 +313,7 @@ const rsync: Tool = (args, out) => {
 	for (const v of valuesOf(f, "e", "rsh")) out.shell(v.text);
 	for (const o of f.operands) remotePath(o, "rsync", out);
 	const to = f.operands.at(-1);
-	if (f.operands.length > 1 && to && !to.text.includes(":")) out.wrote(to.text);
+	if (f.operands.length > 1 && to && (!to.text.includes(":") || onDrive(to.text))) out.wrote(to.text);
 };
 
 const nc: Tool = (args, out) => {

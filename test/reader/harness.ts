@@ -84,6 +84,7 @@ export async function open(
 		JSON.stringify({ blocklist: { enabled: false }, trustedSites: ["github.com", "registry.npmjs.org"] }),
 	);
 	vi.stubEnv("HOME", home);
+	vi.stubEnv("USERPROFILE", home); // the home folder on Windows
 	vi.stubEnv("PI_CODING_AGENT_DIR", agent);
 	vi.stubEnv("PI_GURU_CONFIG", cfg);
 	vi.stubEnv("PI_GURU_SANDBOXED", "");

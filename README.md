@@ -207,7 +207,11 @@ A stop handoff is a short file in `.pi/handoffs` in the project that notes what 
 
 If the judge is in auto mode, which is the default, it may still approve changes it rates low. It never approves a call too large for it to read whole. Some browser calls run without the judge even here, as described under Browsing, such as reading a page, following a link, or opening an address that was given. Every approval by the judge is recorded in the session.
 
-A circuit breaker limits how much the judge approves with no one watching. Once it has approved 10 of the last 50 calls it rated, the next change call that would need it is held, and so is every one after that, `git status` included. The handoff names the circuit breaker and says how many calls were approved. A longer unattended run belongs in a sandbox.
+The circuit breaker exists to stop a run that keeps trying risky things while nobody is watching.
+
+A single refused risky call ends the run on its own, if it was the only thing sent; pi carries on when the agent had sent other calls with it and those went through. Once three of the last fifty calls the judge rated come back medium or high, every further change is held for a person. Calls rated low never count, so a long run of harmless changes is not stopped.
+
+The stop handoff names the circuit breaker and how many calls were rated risky. The number is the `unattendedRiskyLimit` setting. A long unattended run still belongs in a sandbox.
 
 If you launch pi headless inside a sandbox of your own, tell pi-guru so, and it stands aside for that run while keeping its hard denies:
 
@@ -247,7 +251,9 @@ pi -e /path/to/pi-guru/extensions/pi-guru.ts
 
 ### Configuration
 
-`~/.pi/agent/pi-guru.json`, with every key at its default. Set `PI_GURU_CONFIG` to point at a different file.
+Settings live in `~/.pi/agent/pi-guru.json`. [`pi-guru.example.json`](pi-guru.example.json) has every key at its default: if you have no settings file yet, copy it there and edit it. Keep only the lines you change, because a line you leave in stays at that value when a later version changes the default. Set `PI_GURU_CONFIG` to point at a different file.
+
+In short, with the longer lists cut:
 
 ```json
 {
@@ -257,6 +263,8 @@ pi -e /path/to/pi-guru/extensions/pi-guru.ts
   "judgeLayout": "current",
   "judgePrompt": "v5",
   "judgeFacts": true,
+  "reconsiderLevel": "high",
+  "unattendedRiskyLimit": 3,
   "readOnlyTools": [],
   "hardDeny": [],
   "trustedSites": [],
@@ -289,9 +297,10 @@ pi -e /path/to/pi-guru/extensions/pi-guru.ts
 | `judgePrompt` | `v1`–`v5` | Which judge prompt to use. The default `v5` asks whether you requested the action before rating risk, and counts details from a source you told the agent to act on as part of the request. `v1`–`v4` remain for comparison; `v1` and `v2` get neither the separate block for your messages nor tool output. |
 | `judgeFacts` | `true`, `false` | Whether the judge is shown what the deterministic checks found. Their floors apply either way. |
 | `reconsiderLevel` | `high` (default), `medium`, `off` | Under stop asking, the judge rating at or above which a call goes back to the agent to reconsider. Global only. |
+| `unattendedRiskyLimit` | `1`–`50` | With no one watching, how many of the last 50 rated calls may come back medium or high before every further change is held. Default 3. Global only. |
 | `readOnlyTools` | tool names | Extra tools treated as reads and never gated. `bash`, `write`, and `edit` are refused here. |
 | `hardDeny` | regex strings | Extra hard-deny rules, added to the built-in list. |
-| `trustedSites` | hosts or `*.domain` | Sites trusted without asking, remembered across sessions. A URL or a port is read as its host, so every port is trusted; an entry with a path is not used. Global-only. |
+| `trustedSites` | hosts or `*.domain` | Sites trusted without asking, remembered across sessions. A URL or a port is read as its host, so every port is trusted; an entry with a path is not used. On Windows, a network share (`\\nas\share`) goes by its server name, `nas`; a mapped drive such as `Z:` is an ordinary disk. Global-only. |
 | `deniedSites` | hosts or `*.domain` | Sites always denied, with the names below them; holds even under "stop asking about sites". A URL, a port or a path is read as the whole site. pi-guru tells you once about an entry in either list that it can't use. A project may add to it. |
 | `blocklist.enabled` | `true`, `false` | Whether the malicious-site blocklist is checked. Global only. |
 | `blocklist.feeds` | list of `{name, url, format, enabled}` | The lists to download. `format` is `domains` (one host per line; hosts-file and `\|\|host^` lines are read too) or `urls` (one URL per line, or a CSV line holding one). `{NAME}` in a URL is filled from the environment, and the list is skipped while that variable is unset. Replacing the list replaces the defaults. Global only. |
@@ -301,5 +310,21 @@ pi -e /path/to/pi-guru/extensions/pi-guru.ts
 | `browser.searchEngines` | hosts | Sites trusted for browser navigation and typing (not for Bash). Global only. |
 
 If the file can't be read, say after a stray comma, pi-guru tells you and keeps the settings it last read, or asks about every change if there were none. It leaves the broken file alone; `/judge` and `/explain-level` copy it aside before writing a new one.
+
+### Managed computers: proxy and certificates
+
+pi-guru sets pi up to use this computer's own proxy and trusted certificates, including ones set by an administrator. This covers pi's model calls as well as pi-guru's.
+
+| System | Proxy | Certificates |
+|---|---|---|
+| Windows | Fixed proxy or setup script (PAC), from settings or policy | Windows certificate store |
+| macOS | Fixed proxy or setup script (PAC), from settings or a profile | Keychain |
+| Linux | `HTTPS_PROXY` and `HTTP_PROXY`, or GNOME's fixed proxy | System certificate store |
+
+- A proxy you set yourself, in the environment or as `httpProxy` in pi's settings, is used instead.
+- The proxy is also passed to the commands pi runs. Model servers in `models.json` that your system reaches directly stay direct.
+- Not supported: SOCKS proxies, proxies that need a Windows sign-in (NTLM or Kerberos), and finding a proxy by automatic detection alone. Set `httpProxy` for those if you have an HTTP proxy address.
+- Certificate checking always stays on. Certificates need Node 22.19 or later.
+- `PI_GURU_SYSTEM_NETWORK=off` turns all of this off.
 
 A project may add `.pi/pi-guru.json`, read only once you have trusted the project. It can only tighten: shrink `readOnlyTools`, add `hardDeny` rules and `deniedSites`, lower the judge mode or threshold. It cannot change `level`.

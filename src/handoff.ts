@@ -5,7 +5,7 @@
  */
 
 import { lstatSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { redactSecrets } from "./redact.ts";
 import { visible } from "./visible.ts";
 
@@ -57,7 +57,7 @@ function staysInside(cwd: string, dir: string): boolean {
 	for (let d = dir; d !== dirname(d); d = dirname(d)) {
 		try {
 			const real = realpathSync(d);
-			return real === root || real.startsWith(`${root}/`);
+			return real === root || real.startsWith(root.endsWith(sep) ? root : root + sep);
 		} catch (err) {
 			// Not there yet: look at the folder above. A dangling link cannot be checked, so refuse it.
 			if (isLink(d) || (err as NodeJS.ErrnoException).code !== "ENOENT") return false;

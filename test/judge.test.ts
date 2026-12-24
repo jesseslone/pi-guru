@@ -273,73 +273,41 @@ describe("verdictBadge / unavailableHeader", () => {
 });
 
 describe("CircuitBreaker", () => {
-	it("trips on three consecutive medium-risk auto-approvals", () => {
+	it("never trips on low ratings, however many", () => {
 		const b = new CircuitBreaker();
-		expect(b.record("medium", true)).toBe(false);
-		expect(b.record("medium", true)).toBe(false);
-		expect(b.record("medium", true)).toBe(true);
-		expect(b.tripped).toBe(true);
+		for (let i = 0; i < 500; i++) expect(b.record("low", 1)).toBe(false);
 	});
 
-	it("a low-risk auto-approval resets the medium streak", () => {
+	it("trips once the limit of medium or high ratings is reached, low ones between them or not", () => {
 		const b = new CircuitBreaker();
-		b.record("medium", true);
-		b.record("medium", true);
-		b.record("low", true); // resets
-		expect(b.record("medium", true)).toBe(false);
-		expect(b.tripped).toBe(false);
+		expect(b.record("medium", 3)).toBe(false);
+		for (let i = 0; i < 20; i++) b.record("low", 3);
+		expect(b.record("high", 3)).toBe(false);
+		expect(b.record("medium", 3)).toBe(true);
+		expect(b.why).toBe("the judge rated 3 of the last 23 calls medium or high risk");
 	});
 
-	it("a gated (non-auto-approved) medium does not build the streak", () => {
+	it("follows the limit it is given", () => {
 		const b = new CircuitBreaker();
-		b.record("medium", true);
-		b.record("medium", false); // gated — not an auto-approval
-		expect(b.record("medium", true)).toBe(false);
-		expect(b.tripped).toBe(false);
+		expect(b.record("high", 2)).toBe(false);
+		expect(b.tripped(1)).toBe(true);
+		expect(b.record("high", 2)).toBe(true);
 	});
 
-	it("trips on ten auto-approvals within the last fifty judged calls", () => {
+	it("forgets a rating after fifty more", () => {
 		const b = new CircuitBreaker();
-		// 9 low auto-approvals interleaved with gates — no medium streak, under the window cap.
-		for (let i = 0; i < 9; i++) {
-			b.record("low", true);
-			b.record("high", false);
-		}
-		expect(b.tripped).toBe(false);
-		expect(b.record("low", true)).toBe(true); // the tenth auto-approval trips it
+		b.record("high", 2);
+		for (let i = 0; i < 50; i++) b.record("low", 2);
+		expect(b.record("high", 2)).toBe(false);
 	});
 
-	it("drops old calls out of the fifty-call window", () => {
+	it("stays tripped however many low ratings follow, until reset()", () => {
 		const b = new CircuitBreaker();
-		// 9 low auto-approvals, then 50 gated calls push them out of the window.
-		for (let i = 0; i < 9; i++) b.record("low", true);
-		for (let i = 0; i < 50; i++) b.record("high", false);
-		expect(b.tripped).toBe(false);
-		// Nine fresh auto-approvals still under ten in the (now mostly-gated) window.
-		for (let i = 0; i < 9; i++) expect(b.record("low", true)).toBe(false);
-	});
-
-	it("reset() un-trips a tripped breaker (setting a gate level or /judge, the design notes)", () => {
-		const b = new CircuitBreaker();
-		b.record("medium", true);
-		b.record("medium", true);
-		expect(b.record("medium", true)).toBe(true); // tripped on the medium streak
-		expect(b.tripped).toBe(true);
+		b.record("high", 1);
+		for (let i = 0; i < 60; i++) b.record("low", 1);
+		expect(b.tripped(1)).toBe(true);
 		b.reset();
-		expect(b.tripped).toBe(false);
-		// The medium streak is cleared too: two fresh mediums do not re-trip immediately.
-		expect(b.record("medium", true)).toBe(false);
-		expect(b.record("medium", true)).toBe(false);
-	});
-
-	it("reset() clears the fifty-call window, not just the medium streak", () => {
-		const b = new CircuitBreaker();
-		for (let i = 0; i < 9; i++) b.record("low", true);
-		expect(b.record("low", true)).toBe(true); // the tenth auto-approval trips the window rule
-		b.reset();
-		expect(b.tripped).toBe(false);
-		// Nine fresh low auto-approvals are back under ten — the old window is gone.
-		for (let i = 0; i < 9; i++) expect(b.record("low", true)).toBe(false);
+		expect(b.tripped(1)).toBe(false);
 	});
 });
 

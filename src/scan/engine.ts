@@ -13,6 +13,7 @@
 
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
+import { fromDisk, namedShare, onWindows, shareServer, toDisk } from "../disk-path.ts";
 import { quoteValue } from "../fence.ts";
 import { AFTER_URL, trimEnd, upTo } from "../linear.ts";
 import { type Arg, arg, isOpaque, joinPath, toArg, toText, toValues } from "../shell/argv.ts";
@@ -26,7 +27,7 @@ import {
 	pythonUnder,
 	type Run,
 } from "../shell/runs.ts";
-import { baseName, hasMarker, UNKNOWN, type Values } from "../shell/values.ts";
+import { baseName, hasMarker, UNKNOWN, type Values, words } from "../shell/values.ts";
 import {
 	type At,
 	clone,
@@ -168,6 +169,9 @@ const SETTINGS_FILE =
 const WRITES =
 	/\bwrite\w*\s*\(|\bopen\s*\([^)\n]{0,500}["'][wax]|\b(?:copy|rename|move|symlink)\w*\s*\(|(?:^|\s)\d?>{1,2}\s*["'$\w./]|\b(?:tee|cp|mv|ln|install)\s|\bsed\s+-i/m;
 
+/** Commands whose arguments are text to show or look for, not places. */
+const TEXT_ARGS = words("echo printf grep egrep fgrep rg ag ack sed awk gawk jq yq");
+
 export class Engine implements ReaderHost {
 	readonly budget: Budget;
 	readonly home: string;
@@ -221,7 +225,7 @@ export class Engine implements ReaderHost {
 		ctx: Partial<ShellContext> = {},
 	) {
 		this.budget = options.budget ?? new Budget();
-		this.home = ctx.home ?? probe?.home ?? homedir();
+		this.home = ctx.home ?? probe?.home ?? fromDisk(homedir());
 		// Without a folder to stand in, relative paths can't be told.
 		const cwd = ctx.cwd ?? probe?.cwd ?? UNKNOWN;
 		this.reader = new Reader({ cwd, home: this.home, tmp: ctx.tmp }, this, this.budget);
@@ -299,7 +303,9 @@ export class Engine implements ReaderHost {
 	}
 
 	wrote(path: string, state: State): void {
-		this.noteWritten(path, viewOf(state, undefined));
+		const view = viewOf(state, undefined);
+		this.noteWritten(path, view);
+		this.share(path, this.reportFor({ argv: [], env: [], state: view }));
 	}
 
 	unreadable(reason: string, text: string, state: State): void {
@@ -312,7 +318,7 @@ export class Engine implements ReaderHost {
 	/** Interpret one command that is not a wrapper or a builtin of the shell. */
 	private handle(cmd: Cmd): void {
 		const { argv, state } = cmd;
-		const typed = argv[0].text;
+		const typed = onWindows() ? argv[0].text.replaceAll("\\", "/") : argv[0].text;
 		const name = baseName(typed);
 		const out = this.reportFor(cmd);
 		if (typed === "") return;
@@ -322,12 +328,17 @@ export class Engine implements ReaderHost {
 			return;
 		}
 		for (const e of cmd.env) this.environment(e.name, e.value, cmd, out);
+		if (state.place === "here" && !TEXT_ARGS.has(name)) for (const a of argv) this.share(a.text, out);
 		if (state.place === "remote") {
 			toolTargets(name, cmd, out);
 			return;
 		}
 		if (name === "source" || name === ".") {
 			this.sourceFile(cmd, out);
+			return;
+		}
+		if (onWindows() && /\.(?:bat|cmd)$/i.test(typed) && typed.includes("/") && !this.isInstalled(typed)) {
+			out.unknown("a Windows batch file is not read");
 			return;
 		}
 		const runs = codeRunBy(name, argv.slice(1));
@@ -593,9 +604,17 @@ export class Engine implements ReaderHost {
 		}
 	}
 
+	/** A network share is a server like any other: the person says once whether to trust it. */
+	private share(text: string, out: Report): void {
+		const server = namedShare(text.replace(/^--?[\w-]+=/, ""));
+		if (server) out.target(server, "a network share");
+	}
+
 	/** Record code that will run but can't be read. */
 	private unread(origin: string, reason: string, line = 1): void {
 		this.unscannable.push({ origin, reason });
+		// The person is asked about the server instead; once it is trusted, the file is read.
+		if (shareServer(origin) !== undefined && toDisk(origin) === undefined) return;
 		this.unknowns.push({
 			reason: `part of what runs could not be scanned (${quoteValue(origin)}: ${reason})`,
 			origin,
@@ -1519,7 +1538,13 @@ export class Engine implements ReaderHost {
 	// ── files ───────────────────────────────────────────────────────────────────────────────────
 
 	/** Programs installed on the machine or by a package manager: known by name, not read. */
-	private isInstalled(path: string): boolean {
+	private isInstalled(typed: string): boolean {
+		const path = fromDisk(typed);
+		if (
+			onWindows() &&
+			/^\/[a-z]\/(?:windows|program files(?: \(x86\))?)\/|(?:^|\/)\.?v?env\/scripts\/[^/]+$/i.test(path)
+		)
+			return true;
 		if (/^\/(?:usr|bin|sbin|opt\/homebrew|opt\/local|Library|System|Applications|nix|snap)\//.test(path))
 			return true;
 		if (
@@ -1544,7 +1569,7 @@ export class Engine implements ReaderHost {
 	}
 
 	private absolute(path: Arg, state: View): string | undefined {
-		let t = path.text;
+		let t = fromDisk(path.text);
 		if (isOpaque(t) || /[*?[]/.test(t)) return undefined;
 		if (t === "~" || t.startsWith("~/")) t = this.home + t.slice(1);
 		if (state.place === "container") {

@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { fromDisk, toDisk } from "../../src/disk-path.ts";
 import type { ScanProbe } from "../../src/scan/resolve.ts";
 import { scanScript } from "../../src/scan/scan.ts";
 
@@ -9,10 +10,10 @@ const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), "..", "fixtures",
 
 /** A real-filesystem probe rooted at the fixtures directory. */
 const probe: ScanProbe = {
-	cwd: FIXTURES,
+	cwd: fromDisk(FIXTURES),
 	readFile: (path) => {
 		try {
-			return readFileSync(path);
+			return readFileSync(toDisk(path) ?? "");
 		} catch {
 			return undefined;
 		}

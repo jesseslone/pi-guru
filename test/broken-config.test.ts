@@ -65,13 +65,19 @@ describe("an unreadable global config never loosens anything (#35 M3)", () => {
 		expect(loadEffectiveConfig(path)).toMatchObject({ judgeMode: "advise", judgeThreshold: "low" });
 		writeFileSync(
 			path,
-			JSON.stringify({ judgeMode: "strict", judgeThreshold: "lowest", reconsiderLevel: "all" }),
+			JSON.stringify({
+				judgeMode: "strict",
+				judgeThreshold: "lowest",
+				reconsiderLevel: "all",
+				unattendedRiskyLimit: 0,
+			}),
 		);
 		const problems: string[] = [];
 		expect(loadEffectiveConfig(path, undefined, false, (p) => problems.push(p))).toMatchObject({
 			judgeMode: "advise",
 			judgeThreshold: "low",
 			reconsiderLevel: "medium",
+			unattendedRiskyLimit: 1,
 		});
 		expect(problems.join("\n")).toMatch(/judgeMode[\s\S]*judgeThreshold[\s\S]*reconsiderLevel/);
 	});

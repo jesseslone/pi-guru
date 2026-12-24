@@ -8,8 +8,9 @@
  */
 
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { posix } from "node:path";
 import { fileURLToPath } from "node:url";
+import { fromDisk } from "./disk-path.ts";
 import { joinedLiterals, literals } from "./linear.ts";
 import { realOf } from "./real-path.ts";
 import {
@@ -35,6 +36,9 @@ import {
 import type { ShellCommand, ShellReading } from "./shell/walk.ts";
 import { SANDBOXES } from "./shell/wrappers.ts";
 
+const { basename, dirname, join } = posix;
+
+/** Every path in here is in the form of `disk-path.ts`. */
 export interface ProtectContext {
 	/** The folder pi was started in. */
 	cwd: string;
@@ -50,12 +54,15 @@ export interface ProtectContext {
 
 /** The context of the running process, for a session started in `cwd`. */
 export function defaultProtect(cwd: string, extra: Partial<ProtectContext> = {}): ProtectContext {
+	const own = fromDisk(fileURLToPath(import.meta.url));
 	return {
-		cwd,
-		home: homedir(),
-		tmp: tmpdir(),
-		packageDir: dirname(dirname(fileURLToPath(import.meta.url))),
+		home: fromDisk(homedir()),
+		tmp: fromDisk(tmpdir()),
+		packageDir: dirname(dirname(own)),
 		...extra,
+		cwd: fromDisk(cwd),
+		...(extra.agentDir ? { agentDir: fromDisk(extra.agentDir) } : {}),
+		...(extra.configPath ? { configPath: fromDisk(extra.configPath) } : {}),
 	};
 }
 
@@ -141,7 +148,8 @@ interface Places {
 	agentDirs: string[];
 	configPaths: string[];
 	own: string | undefined;
-	cwd: string;
+	/** The project folder as given and as it really is, which differ under a link or a short name. */
+	project: string[];
 	/** Real files behind the startup and settings names, with the reason each is protected. */
 	linked: Map<string, string>;
 }
@@ -157,7 +165,7 @@ function placesOf(ctx: ProtectContext): Places {
 		agentDirs: agentDirs(ctx),
 		configPaths: configPaths(ctx),
 		own: ownDir(ctx),
-		cwd: fold(realPath(ctx.cwd)),
+		project: [fold(ctx.cwd), fold(realPath(ctx.cwd))],
 		linked,
 	};
 }
@@ -171,7 +179,7 @@ export function protectedPath(
 	for (const p of forms(t)) {
 		const reason = hasMarker(p) ? matchPattern(p, t.touch, ctx, at) : matchPath(p, t.touch, at);
 		// Copying a startup file into the project is a backup, not a change to how a shell starts.
-		if (reason === STARTUP_REASON && t.derived && within(p, at.cwd)) continue;
+		if (reason === STARTUP_REASON && t.derived && at.project.some((dir) => within(p, dir))) continue;
 		if (reason) return reason;
 	}
 	// Startup and settings files are often links into a dotfiles folder; the file they point at counts.

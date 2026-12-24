@@ -447,7 +447,7 @@ describe("pi-guru-bench extension entry", () => {
 		);
 		writeFileSync(
 			join(results, `${runId}.lock`),
-			`${JSON.stringify({ pid: 1, startedAt: "2026-09-02T00:00:00.000Z" })}\n`,
+			`${JSON.stringify({ pid: process.ppid, startedAt: "2026-09-02T00:00:00.000Z" })}\n`,
 		);
 
 		const captured = fakePi();
@@ -460,7 +460,7 @@ describe("pi-guru-bench extension entry", () => {
 		).toBe(true);
 		// The lock is left intact for the live holder — the refusing dispatch never took it over.
 		const lock = JSON.parse(readFileSync(join(results, `${runId}.lock`), "utf8"));
-		expect(lock.pid).toBe(1);
+		expect(lock.pid).toBe(process.ppid);
 	});
 
 	it("a completed run leaves no `<run>.lock` behind", async () => {

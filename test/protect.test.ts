@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { fromDisk } from "../src/disk-path.ts";
 import { buildRules, hardDenyBash, hardDenyPath } from "../src/hard-deny.ts";
 
 // Every command here is only ever read as a string. Home and project are empty scratch folders.
@@ -12,11 +13,11 @@ mkdirSync(join(home, ".pi", "agent", "extensions"), { recursive: true });
 mkdirSync(join(cwd, ".pi"), { recursive: true });
 symlinkSync(join(home, ".pi", "agent"), join(cwd, "agent-link"));
 const ctx = {
-	cwd,
-	home,
+	cwd: fromDisk(cwd),
+	home: fromDisk(home),
 	tmp: "/tmp",
 	packageDir: "/opt/pkg/pi-guru",
-	configPath: join(root, "cfg", "mine.json"),
+	configPath: fromDisk(join(root, "cfg", "mine.json")),
 };
 const rules = buildRules();
 const bash = (c: string) => hardDenyBash(c, rules, ctx);
@@ -134,6 +135,13 @@ describe("self-protection: bash (H1)", () => {
 		expect(bash("PI_GURU_SANDBOXED=1 sandbox-exec -f .sandbox.sb pi -p go")).toBeUndefined();
 	});
 
+	it("lets a startup file be copied into a project that was opened through a link", () => {
+		symlinkSync(cwd, join(root, "proj-link"));
+		const linked = { ...ctx, cwd: fromDisk(join(root, "proj-link")) };
+		expect(hardDenyBash("cp ~/.zshrc .", rules, linked)).toBeUndefined();
+		expect(hardDenyBash("cp x ~/.zshrc", rules, linked)).toBeTruthy();
+	});
+
 	it("protects the file a startup link points at", () => {
 		mkdirSync(join(home, "dotfiles"), { recursive: true });
 		writeFileSync(join(home, "dotfiles", "zsh"), "");
@@ -172,7 +180,7 @@ describe("self-protection: write and edit paths (H1)", () => {
 	});
 
 	it("resolves a relative path against the session folder", () => {
-		const inAgent = { ...ctx, cwd: join(home, ".pi", "agent") };
+		const inAgent = { ...ctx, cwd: fromDisk(join(home, ".pi", "agent")) };
 		expect(hardDenyPath("pi-guru.json", rules, inAgent)).toBeTruthy();
 		expect(hardDenyPath("../agent/pi-guru.json", rules, inAgent)).toBeTruthy();
 		expect(path("pi-guru.json")).toBeUndefined();

@@ -27,8 +27,7 @@
  */
 
 import { readdirSync, readFileSync, statSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { uuidv7 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, ToolCallEvent } from "@earendil-works/pi-coding-agent";
 import {
@@ -75,6 +74,7 @@ import {
 	setLevelInConfig,
 } from "../src/config.ts";
 import { internalErrorBlock } from "../src/denial.ts";
+import { fromDisk, openShares, shareServer, toDisk } from "../src/disk-path.ts";
 import { makeExplainer } from "../src/explain.ts";
 import { randomNonce } from "../src/fence.ts";
 import {
@@ -108,6 +108,7 @@ import { PROVENANCE_VERSIONS } from "../src/judge-prompt.ts";
 import { ALL_LEVELS, isExplanationLevel } from "../src/levels.ts";
 import { type Completer, totalTokens } from "../src/model.ts";
 import { assistantTextOf, collectReadCalls, runNarration } from "../src/narrate.ts";
+import { useSystemNetwork } from "../src/network/system.ts";
 import { normalizeBash, normalizeEdit, normalizeOther, normalizeWrite, wholeCall } from "../src/normalize.ts";
 import { notify } from "../src/notify.ts";
 import { type CallPicture, readCall } from "../src/picture.ts";
@@ -151,6 +152,7 @@ import { detectSandbox } from "../src/sandbox.ts";
 import type { ScanProbe } from "../src/scan/resolve.ts";
 import type { ScriptScan } from "../src/scan/scan.ts";
 import { renderScanSummary } from "../src/scan/summary.ts";
+import { joinPath } from "../src/shell/argv.ts";
 import { codemodeDestinations } from "../src/sites/codemode.ts";
 import { onlyGatedCalls } from "../src/sites/codemode-calls.ts";
 import { extractDestinations } from "../src/sites/extract.ts";
@@ -208,6 +210,7 @@ interface JudgeState {
 }
 
 export default function (pi: ExtensionAPI) {
+	const network = useSystemNetwork(join(getAgentDir(), "models.json"));
 	// The global config lives at ~/.pi/agent/pi-guru.json. `PI_GURU_CONFIG` overrides that path
 	// — used to point the config elsewhere for non-interactive (`pi -p`) checks without touching
 	// a person's real config. `/explain-level` and `/judge` write to this path.
@@ -247,7 +250,11 @@ export default function (pi: ExtensionAPI) {
 	// moves it too), loaded once, refreshed in the background when stale. Lookups are in memory only.
 	const blocklistDir = join(dirname(globalConfigPath), "pi-guru-blocklist");
 	const overrideLogPath = join(blocklistDir, "overrides.log");
-	const blocklist = new BlocklistRuntime({ dir: blocklistDir, fetch: (u, i) => fetch(u, i), now: Date.now });
+	const blocklist = new BlocklistRuntime({
+		dir: blocklistDir,
+		fetch: (u, i) => network.ready.then(() => fetch(u, i)),
+		now: Date.now,
+	});
 	// Browser state for this session: the current page, what was read from local files
 	// (for the data-in-URL rule), and the untrusted-content taint.
 	let browserState = new BrowserState();
@@ -279,7 +286,15 @@ export default function (pi: ExtensionAPI) {
 				defaultSeedProbe({ cwd: ctx.cwd, providerEndpoint: ctx.model?.baseUrl }),
 			);
 			const seeds = seedEntries.map((e) => e.pattern);
-			siteTrust = new SiteTrust({ seeds, trusted: config.trustedSites, denied: config.deniedSites });
+			// The person opened pi on this share themselves.
+			const server = shareServer(fromDisk(ctx.cwd));
+			if (server) seeds.push(server);
+			const trust = new SiteTrust({ seeds, trusted: config.trustedSites, denied: config.deniedSites });
+			siteTrust = trust;
+			openShares((name) => {
+				const host = normalizeHost(name);
+				return host !== undefined && trust.classify(host) === "trusted";
+			});
 		}
 		// Keep current with config each call: always-trust/deny we persist, plus any project-added
 		// denied sites (tighten-only). The sets are idempotent, so re-adding is a no-op.
@@ -345,10 +360,20 @@ export default function (pi: ExtensionAPI) {
 		updateStatus(
 			ctx,
 			gateLevel,
-			effectiveJudgeMode(resolve.mode, judge.breaker.tripped, gateLevel, attended(ctx)),
+			effectiveJudgeMode(
+				resolve.mode,
+				judge.breaker.tripped(config.unattendedRiskyLimit),
+				gateLevel,
+				attended(ctx),
+			),
 			effectiveThreshold(resolve.threshold, attended(ctx)),
 			judge.counts,
-			breakerDropped(resolve.mode, judge.breaker.tripped, gateLevel, attended(ctx)),
+			breakerDropped(
+				resolve.mode,
+				judge.breaker.tripped(config.unattendedRiskyLimit),
+				gateLevel,
+				attended(ctx),
+			),
 		);
 		ctx.ui.notify(`pi-guru: gate level set to ${gateLevel}`, "info");
 		return true;
@@ -392,6 +417,7 @@ export default function (pi: ExtensionAPI) {
 			// Keep the blocklist fresh without ever waiting on it.
 			void blocklist.maybeRefresh(config.blocklist, warnBlocklist(ctx));
 			const rules = buildRules(config.hardDeny);
+			ensureSiteTrust(ctx, config); // which network shares may be opened, before anything is read
 			const protect = defaultProtect(ctx.cwd, { agentDir: getAgentDir(), configPath: globalConfigPath });
 
 			// The project judge view (for the gate-level cap) is read once per call; the status line
@@ -402,10 +428,20 @@ export default function (pi: ExtensionAPI) {
 				updateStatus(
 					ctx,
 					gateLevel,
-					effectiveJudgeMode(r.mode, judge.breaker.tripped, gateLevel, attended(ctx)),
+					effectiveJudgeMode(
+						r.mode,
+						judge.breaker.tripped(config.unattendedRiskyLimit),
+						gateLevel,
+						attended(ctx),
+					),
 					effectiveThreshold(r.threshold, attended(ctx)),
 					judge.counts,
-					breakerDropped(r.mode, judge.breaker.tripped, gateLevel, attended(ctx)),
+					breakerDropped(
+						r.mode,
+						judge.breaker.tripped(config.unattendedRiskyLimit),
+						gateLevel,
+						attended(ctx),
+					),
 				);
 			};
 
@@ -487,7 +523,7 @@ export default function (pi: ExtensionAPI) {
 			const filesNow = (seen?: CallPicture) =>
 				call.command
 					? runFiles(call.command, protect, readRun, seen)
-					: namedFiles(scripts ?? [], ctx.cwd, readRun);
+					: namedFiles(scripts ?? [], protect.cwd, readRun);
 			const files = filesNow(picture);
 			// A browser call is about the page it was sent on: on another one it is another call.
 			const onPage = classifyBrowserCall(event.toolName, call.input, config.browser)
@@ -531,8 +567,8 @@ export default function (pi: ExtensionAPI) {
 						trust,
 						gate: (req) => presentSiteGate(ctx, req),
 						hasUI: ctx.hasUI,
-						home: homedir(),
-						cwd: ctx.cwd,
+						home: protect.home,
+						cwd: protect.cwd,
 						persistTrust: (p) => addSiteToConfig(globalConfigPath, "trustedSites", p),
 						persistDeny: (p) => addSiteToConfig(globalConfigPath, "deniedSites", p),
 						tainted: () => taint.tainted,
@@ -572,12 +608,22 @@ export default function (pi: ExtensionAPI) {
 				onlyGatedCalls(script, config.readOnlyTools);
 			const buildPipelineDeps = (): PipelineDeps => {
 				const resolve = resolveSessionJudge(gateLevel, config, projectView);
-				const effMode = effectiveJudgeMode(resolve.mode, judge.breaker.tripped, gateLevel, attended(ctx));
+				const effMode = effectiveJudgeMode(
+					resolve.mode,
+					judge.breaker.tripped(config.unattendedRiskyLimit),
+					gateLevel,
+					attended(ctx),
+				);
 				// The breaker's drop-to-advise applies only in an unattended run at gate level `ask`
 				//: interactively, or under a session auto level, a trip never changes
 				// behavior. `dropped` is the current dropped state for the gate header.
 				const breakerApplies = gateLevel === "ask" && !attended(ctx);
-				const dropped = breakerDropped(resolve.mode, judge.breaker.tripped, gateLevel, attended(ctx));
+				const dropped = breakerDropped(
+					resolve.mode,
+					judge.breaker.tripped(config.unattendedRiskyLimit),
+					gateLevel,
+					attended(ctx),
+				);
 				refreshStatus();
 				return {
 					rules,
@@ -754,6 +800,7 @@ export default function (pi: ExtensionAPI) {
 		given = new GivenAddresses();
 		taint.tainted = false;
 		observed = new Set();
+		if (network.problem) tellOnce(ctx)(`pi-guru: ${network.problem}`);
 		try {
 			const config = loadEffectiveConfig(globalConfigPath);
 			takeInSession(ctx, config);
@@ -1051,12 +1098,22 @@ export default function (pi: ExtensionAPI) {
 			);
 
 			if (tokens.length === 0) {
-				const effMode = effectiveJudgeMode(config.judgeMode, judge.breaker.tripped, gateLevel, attended(ctx));
+				const effMode = effectiveJudgeMode(
+					config.judgeMode,
+					judge.breaker.tripped(config.unattendedRiskyLimit),
+					gateLevel,
+					attended(ctx),
+				);
 				const effThreshold = effectiveThreshold(config.judgeThreshold, attended(ctx));
 				const modeText = effMode === "auto" ? `auto (threshold ${effThreshold})` : effMode;
 				// The breaker drop is reported only when it actually applies (configured auto at gate
 				// level `ask`, the design notes); a session auto level ignores a tripped breaker.
-				const dropped = breakerDropped(config.judgeMode, judge.breaker.tripped, gateLevel, attended(ctx));
+				const dropped = breakerDropped(
+					config.judgeMode,
+					judge.breaker.tripped(config.unattendedRiskyLimit),
+					gateLevel,
+					attended(ctx),
+				);
 				const trippedText = dropped
 					? " — dropped to advise this session (/gate level auto-medium or /judge auto)"
 					: "";
@@ -1125,20 +1182,22 @@ function fromPipedText(ctx: ExtensionContext, command: string): boolean {
  * A hard 4 MiB ceiling guards against a huge read before the scan's own per-file cap; anything over
  * it (or unreadable) returns undefined and is reported as unscannable.
  */
-function scanProbe(cwd: string): ScanProbe {
+function scanProbe(folder: string): ScanProbe {
 	return {
-		cwd,
+		cwd: fromDisk(folder),
 		readFile(path) {
 			try {
-				if (statSync(path).size > 4 * 1024 * 1024) return undefined;
-				return readFileSync(path);
+				const disk = toDisk(path);
+				if (disk === undefined || statSync(disk).size > 4 * 1024 * 1024) return undefined;
+				return readFileSync(disk);
 			} catch {
 				return undefined;
 			}
 		},
 		list(dir) {
 			try {
-				return readdirSync(dir);
+				const disk = toDisk(dir);
+				return disk === undefined ? undefined : readdirSync(disk);
 			} catch {
 				return undefined;
 			}
@@ -1162,7 +1221,7 @@ function storable(data: EntryData): EntryData {
 function fileReader(cwd: string): (path: string) => string | undefined {
 	const probe = scanProbe(cwd);
 	return (path) => {
-		const bytes = probe.readFile(resolve(cwd, path));
+		const bytes = probe.readFile(joinPath(probe.cwd, path));
 		return bytes === undefined ? undefined : Buffer.from(bytes).toString("utf8");
 	};
 }
@@ -1322,22 +1381,23 @@ function buildJudgeStage(
 
 		if (action.kind === "auto-approve") {
 			judge.counts.autoApproved++;
-			const tripped = judge.breaker.record(action.verdict.risk, true);
-			// Only report the drop when the breaker actually applies (configured auto at gate level
-			// `ask`, the design notes) — a session auto level ignores the trip, so it must not say otherwise.
-			if (tripped && breakerApplies && !judge.notifiedTrip) {
-				judge.notifiedTrip = true;
-				ctx.ui.notify(
-					`pi-guru: circuit breaker: ${judge.breaker.why} with no one watching, so every further change is held for a person`,
-					"warning",
-				);
-			}
+			judge.breaker.record(action.verdict.risk, config.unattendedRiskyLimit);
 			refreshStatus();
 			return { kind: "auto-approve", verdictLine: verdictBadge(action.verdict) };
 		}
 
 		judge.counts.gated++;
-		if (outcome.available) judge.breaker.record(outcome.verdict.risk, false);
+		const tripped =
+			outcome.available && judge.breaker.record(outcome.verdict.risk, config.unattendedRiskyLimit);
+		// Only report the drop when the breaker actually applies: a session auto level
+		// ignores the trip, so it must not say otherwise.
+		if (tripped && breakerApplies && !judge.notifiedTrip) {
+			judge.notifiedTrip = true;
+			ctx.ui.notify(
+				`pi-guru: circuit breaker: ${judge.breaker.why} with no one watching, so every further change is held for a person`,
+				"warning",
+			);
+		}
 		refreshStatus();
 		// While the breaker holds the session in advise, the gate header says so, so the
 		// person knows why they are deciding this and how it changed.

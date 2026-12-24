@@ -689,56 +689,47 @@ export function decideJudgeAction(
 }
 
 /**
- * The session circuit breaker (CONTEXT.md / the design notes). It trips when the judge has
- * auto-approved three medium-risk calls in a row, or ten of the last fifty judged calls.
- * Tripping drops the session to advise; the caller reads `tripped` and stops auto-approving.
- * Counters are per session, in memory.
+ * The session circuit breaker (CONTEXT.md / the design notes). It trips when too many of the last fifty
+ * calls the judge rated came back medium or high: the run keeps trying risky things. Low ratings
+ * never trip it, so a long run of harmless changes goes on. Unattended, a refused call sent alone
+ * already ends the run; this catches one whose risky calls travel with harmless ones, which pi lets
+ * go on. Once tripped it stays so until `reset`. Per session, in memory.
  */
 export class CircuitBreaker {
-	private consecutiveMedium = 0;
-	/** Sliding window over the last fifty judged calls; true = auto-approved. */
-	private window: boolean[] = [];
 	private static readonly WINDOW = 50;
-	private static readonly MAX_MEDIUM_STREAK = 3;
-	private static readonly MAX_AUTO_IN_WINDOW = 10;
+	/** The last fifty ratings; true = medium or high. */
+	private window: boolean[] = [];
+	private trip = false;
 
-	/**
-	 * Record one judged call (a call the judge produced a verdict for). `autoApproved` is
-	 * true when the judge approved it on the person's behalf. Returns whether the breaker is
-	 * now tripped.
-	 */
-	record(risk: RiskLevel, autoApproved: boolean): boolean {
-		this.window.push(autoApproved);
+	/** Record one rating. Returns whether the breaker is now tripped under this limit. */
+	record(risk: RiskLevel, limit: number): boolean {
+		if (this.trip) return true;
+		this.window.push(risk !== "low");
 		if (this.window.length > CircuitBreaker.WINDOW) this.window.shift();
-		if (autoApproved) {
-			this.consecutiveMedium = risk === "medium" ? this.consecutiveMedium + 1 : 0;
-		}
-		return this.tripped;
+		this.trip = this.risky >= limit;
+		return this.trip;
 	}
 
 	/**
-	 * Clear every counter, so the breaker is un-tripped again. The extension calls this whenever a
-	 * person sets the judge mode (`/judge`) or the session gate level (the gate's second menu or
-	 * `/gate level`, the design notes): both are explicit, present-person choices, so a prior trip must not
-	 * linger over the fresh one.
+	 * Clear it. The extension calls this whenever a person sets the judge mode (`/judge`) or the
+	 * session gate level: an explicit choice, so a prior trip must not linger over it.
 	 */
 	reset(): void {
-		this.consecutiveMedium = 0;
 		this.window = [];
+		this.trip = false;
 	}
 
-	/** Why it tripped, as a sentence for the person who finds the run stopped. */
+	/** Why it tripped, for the person who finds the run stopped. */
 	get why(): string {
-		const approved = this.window.filter(Boolean).length;
-		return approved >= CircuitBreaker.MAX_AUTO_IN_WINDOW
-			? `the judge approved ${approved} of the last ${this.window.length} calls it rated`
-			: `the judge approved ${this.consecutiveMedium} medium-risk calls in a row`;
+		return `the judge rated ${this.risky} of the last ${this.window.length} calls medium or high risk`;
 	}
 
-	/** Whether the breaker has tripped — the session should be in advise from here on. */
-	get tripped(): boolean {
-		if (this.consecutiveMedium >= CircuitBreaker.MAX_MEDIUM_STREAK) return true;
-		const autoApprovals = this.window.filter(Boolean).length;
-		return autoApprovals >= CircuitBreaker.MAX_AUTO_IN_WINDOW;
+	/** Whether the session should be in advise from here on. */
+	tripped(limit: number): boolean {
+		return this.trip || this.risky >= limit;
+	}
+
+	private get risky(): number {
+		return this.window.filter(Boolean).length;
 	}
 }

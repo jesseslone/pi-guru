@@ -49,11 +49,11 @@ export class Budget {
 	/** {@link spent}, reading the clock now: for between steps that each take a while. */
 	check(): boolean {
 		const waited = performance.now() - this.started - this.freeWait;
-		if (waited > this.maxWait) this.over = true;
+		if (waited > this.maxWait || this.ms === 0) this.over = true;
 		else if (waited > this.ms) {
 			const { user, system } = process.cpuUsage(this.used);
 			this.over ||= (user + system) / 1000 - this.freeMs > this.ms;
-		} else if (this.ms === 0) this.over = true;
+		}
 		return this.over;
 	}
 }

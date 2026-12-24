@@ -8,7 +8,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { basename, isAbsolute, relative, resolve } from "node:path";
+import { posix } from "node:path";
 import type { Fact } from "./assess/types.ts";
 import { classifyTool } from "./classify.ts";
 import { BLOCKED_HEADLINE } from "./denial.ts";
@@ -27,9 +27,12 @@ import {
 } from "./protect.ts";
 import type { ScanProbe } from "./scan/resolve.ts";
 import type { ScriptScan } from "./scan/scan.ts";
+import { joinPath } from "./shell/argv.ts";
 import { inlineCode, mayChange, runs, targets } from "./shell/effects.ts";
 import { hasMarker, resolveIn } from "./shell/values.ts";
 import type { ShellContext } from "./shell/walk.ts";
+
+const { basename, relative } = posix;
 
 type ReadFile = ScanProbe["readFile"];
 
@@ -52,7 +55,7 @@ export function runFiles(
 ): RunFile[] {
 	const found = new Map<string, RunFile>();
 	const add = (path: string, aside?: true): void => {
-		const full = isAbsolute(path) ? path : resolve(ctx.cwd, path);
+		const full = joinPath(ctx.cwd, path);
 		if (!hasMarker(full) && !found.has(full) && found.size < MAX_FILES)
 			found.set(full, { path: full, bytes: readFile(full), ...(aside ? { aside } : {}) });
 	};
@@ -68,7 +71,7 @@ export function runFiles(
 /** Files a call names outright as what it runs. */
 export function namedFiles(paths: string[], cwd: string, readFile: ReadFile): RunFile[] {
 	return paths.map((p) => {
-		const path = resolve(cwd, p);
+		const path = joinPath(cwd, p);
 		return { path, bytes: readFile(path) };
 	});
 }
@@ -149,7 +152,7 @@ function writtenBy(call: ToolCallBlock, ctx: ProtectContext): Written[] {
 	if (BROWSER.test(call.name)) {
 		// A browser tool saves to the name it is given, against the project folder.
 		if (/run_code/i.test(call.name) || typeof args.filename !== "string") return [];
-		return [{ path: fold(realPath(resolve(ctx.cwd, args.filename))), tree: false }];
+		return [{ path: fold(realPath(joinPath(ctx.cwd, args.filename))), tree: false }];
 	}
 	if (classifyTool(call.name) === "read") return [];
 	const path = [args.path, args.file_path, args.filePath, args.file].find((p) => typeof p === "string");
@@ -199,7 +202,7 @@ export function sameMessageBlock(
 		const hit = written.find(
 			(w) => within(w.path, root) && new RegExp(pattern.source, "i").test(w.path.slice(root.length + 1)),
 		);
-		if (hit) return reason(resolve(dir, hit.path.slice(root.length + 1)));
+		if (hit) return reason(joinPath(dir, hit.path.slice(root.length + 1)));
 	}
 	const files = typeof run === "string" ? runFiles(run, ctx, read, picture) : namedFiles(run, ctx.cwd, read);
 	for (const f of files) {

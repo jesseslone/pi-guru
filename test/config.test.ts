@@ -31,6 +31,7 @@ describe("parseConfig", () => {
 			trustedSites: [],
 			deniedSites: [],
 			reconsiderLevel: "high",
+			unattendedRiskyLimit: 3,
 			blocklist: defaultBlocklistConfig(),
 			browser: defaultBrowserConfig(),
 		});
@@ -46,6 +47,7 @@ describe("parseConfig", () => {
 			trustedSites: [],
 			deniedSites: [],
 			reconsiderLevel: "high",
+			unattendedRiskyLimit: 3,
 			blocklist: defaultBlocklistConfig(),
 			browser: defaultBrowserConfig(),
 		});
@@ -64,6 +66,7 @@ describe("parseConfig", () => {
 			trustedSites: [],
 			deniedSites: [],
 			reconsiderLevel: "high",
+			unattendedRiskyLimit: 3,
 			blocklist: defaultBlocklistConfig(),
 			browser: defaultBrowserConfig(),
 		});
@@ -102,6 +105,7 @@ describe("mergeConfigs — tighten only", () => {
 		trustedSites: [],
 		deniedSites: [],
 		reconsiderLevel: "high",
+		unattendedRiskyLimit: 3,
 		blocklist: defaultBlocklistConfig(),
 		browser: defaultBrowserConfig(),
 		...over,
@@ -271,6 +275,7 @@ describe("loadConfigFile / loadEffectiveConfig", () => {
 			trustedSites: [],
 			deniedSites: [],
 			reconsiderLevel: "high",
+			unattendedRiskyLimit: 3,
 			blocklist: defaultBlocklistConfig(),
 			browser: defaultBrowserConfig(),
 		});
@@ -446,5 +451,21 @@ describe("blocklist and browser config", () => {
 		const raw = JSON.parse(readFileSync(path, "utf8"));
 		expect(raw.level).toBe("technical");
 		expect(raw.blocklist).toEqual({ refreshHours: 6, overrides: ["bad.example"] });
+	});
+});
+
+describe("unattendedRiskyLimit", () => {
+	it("defaults to 3 and takes whole numbers from 1 to 50", () => {
+		expect(parseConfig({}).unattendedRiskyLimit).toBe(3);
+		expect(parseConfig({ unattendedRiskyLimit: 10 }).unattendedRiskyLimit).toBe(10);
+		for (const bad of [0, -1, 2.5, 51, "10", null])
+			expect(parseConfig({ unattendedRiskyLimit: bad }).unattendedRiskyLimit).toBe(3);
+	});
+
+	it("a project config cannot change it", () => {
+		const global = parseConfig({ unattendedRiskyLimit: 2 });
+		expect(mergeConfigs(global, parseProjectConfig({ unattendedRiskyLimit: 40 })).unattendedRiskyLimit).toBe(
+			2,
+		);
 	});
 });

@@ -1,6 +1,7 @@
 /** One argument as plain text, for the tables that say what a command's options mean. */
 
 import { posix } from "node:path";
+import { fromDisk } from "../disk-path.ts";
 import { OPAQUE } from "../sites/normalize.ts";
 import { GLOB_CLASS, GLOB_ONE, GLOB_STAR, TOKEN, UNKNOWN, type Values } from "./values.ts";
 
@@ -15,6 +16,7 @@ export const arg = (text: string): Arg => ({ text });
 export const isOpaque = (a: Arg | string): boolean => (typeof a === "string" ? a : a.text).includes(OPAQUE);
 
 export function joinPath(cwd: string, path: string): string {
+	path = fromDisk(path);
 	return posix.normalize(path.startsWith("/") ? path : `${cwd}/${path}`).replace(/(.)\/$/, "$1");
 }
 

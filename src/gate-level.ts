@@ -20,8 +20,7 @@ export type GateLevel = "ask" | "auto-low" | "auto-medium" | "off";
 /**
  * The judge mode actually in force. A tripped judge circuit breaker drops a
  * configured `auto` to `advise` — but only in an **unattended** run (no UI), at gate level `ask`.
- * The breaker exists to catch a runaway or steered judge that keeps rubber-stamping when nobody is
- * watching; interactively the person sees every auto-approval in scrollback and controls the gate
+ * The breaker exists to stop a run that keeps trying risky things when nobody is watching; interactively the person sees every auto-approval in scrollback and controls the gate
  * level, so a trip there would only nag. Two cases never drop:
  *   - an interactive session (`hasUI`), even at gate level `ask`;
  *   - any session auto level (`auto-low`/`auto-medium`), which is an explicit present-person choice.
@@ -58,9 +57,6 @@ export function breakerDropped(
  * to review, the judge auto-approves only the clearly-safe calls and gates the rest (which, with no
  * UI, blocks and hands off). Interactively the configured/session threshold stands.
  */
-// Note: with the threshold capped to low unattended, a medium verdict is never auto-approved
-// there, so the breaker's "3 consecutive medium approvals" rule cannot trip unattended — only its
-// "10 low approvals in the window" rule can.
 export function effectiveThreshold(threshold: Threshold, hasUI: boolean): Threshold {
 	return hasUI ? threshold : "low";
 }

@@ -5,6 +5,7 @@
 
 import { type Arg, arg } from "./argv.ts";
 import { type FlagSpec, has, readFlags, valuesOf } from "./flags.ts";
+import { onlyLooks } from "./powershell.ts";
 import { SHELLS, shellRun } from "./shell-args.ts";
 import { words } from "./values.ts";
 
@@ -148,7 +149,9 @@ export function codeRunBy(name: string, args: Arg[]): Run[] | undefined {
 			return otherRun(args, { short: "ec" }, ["e"], []);
 		case "pwsh":
 		case "powershell":
-			return [{ kind: "unknown", reason: "PowerShell code is not read" }];
+			return onlyLooks(args)
+				? [{ kind: "unread", what: "PowerShell commands that look at things here" }]
+				: [{ kind: "unknown", reason: "PowerShell code is not read" }];
 		case "go":
 			return goRun(args);
 		case "cargo":
