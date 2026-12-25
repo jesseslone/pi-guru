@@ -13,6 +13,7 @@ import type { Fact } from "./assess/types.ts";
 import { classifyTool } from "./classify.ts";
 import { BLOCKED_HEADLINE } from "./denial.ts";
 import { quoteValue } from "./fence.ts";
+import { commandOf } from "./normalize.ts";
 import { type CallPicture, readCall, readCommand } from "./picture.ts";
 import {
 	buildsProtected,
@@ -54,6 +55,7 @@ export function runFiles(
 	picture: CallPicture = readCall(command, ctx, { cwd: ctx.cwd, readFile }),
 ): RunFile[] {
 	const found = new Map<string, RunFile>();
+	const { made } = picture.scan;
 	const add = (path: string, aside?: true): void => {
 		const full = joinPath(ctx.cwd, path);
 		if (!hasMarker(full) && !found.has(full) && found.size < MAX_FILES)
@@ -65,7 +67,9 @@ export function runFiles(
 	for (const u of picture.scan.unscannable)
 		if (!u.origin.startsWith("<") && u.origin !== "scan") add(u.origin);
 	for (const p of picture.scan.aside) add(p, true);
-	return [...found.values()];
+	// A file the command writes itself runs with that text, or as it is now if the write does not happen.
+	const texts = [...made].map(([path, text]) => ({ path, bytes: Buffer.from(text) }));
+	return [...found.values(), ...texts];
 }
 
 /** Files a call names outright as what it runs. */
@@ -124,9 +128,10 @@ interface Written {
 
 function writtenBy(call: ToolCallBlock, ctx: ProtectContext): Written[] {
 	const args = (call.arguments ?? {}) as Record<string, unknown>;
-	if (call.name === "bash") {
-		if (typeof args.command !== "string") return [];
-		return readCommand(args.command, ctx).commands.flatMap((c) => {
+	if (call.name === "bash" || call.name === "powershell") {
+		const command = commandOf(call.name, args);
+		if (command === undefined) return [];
+		return readCommand(command, ctx).commands.flatMap((c) => {
 			if (c.at.place !== "here") return [];
 			if (/^(?:npm|pnpm|yarn|bun)$/.test(c.name)) return [];
 			if (c.name === "git" && !c.args.some((a) => a.some((v) => GIT_REWRITES.test(v)))) return [];
@@ -179,9 +184,7 @@ export function sameMessageBlock(
 	readFile: ReadFile,
 ): string | undefined {
 	const siblings = calls.filter((c) =>
-		callId !== undefined && c.id !== undefined
-			? c.id !== callId
-			: !(c.name === "bash" && (c.arguments as { command?: unknown })?.command === run),
+		callId !== undefined && c.id !== undefined ? c.id !== callId : commandOf(c.name, c.arguments) !== run,
 	);
 	const written = siblings.flatMap((c) => writtenBy(c, ctx));
 	if (written.length === 0) return undefined;

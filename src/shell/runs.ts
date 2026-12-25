@@ -4,12 +4,13 @@
  */
 
 import { type Arg, arg } from "./argv.ts";
+import { cmdRun } from "./batch.ts";
 import { type FlagSpec, has, readFlags, valuesOf } from "./flags.ts";
-import { onlyLooks } from "./powershell.ts";
+import { powerShellRun } from "./powershell.ts";
 import { SHELLS, shellRun } from "./shell-args.ts";
 import { words } from "./values.ts";
 
-export type Language = "shell" | "python" | "javascript" | "other";
+export type Language = "shell" | "python" | "javascript" | "powershell" | "batch" | "other";
 
 export type Run =
 	| { kind: "inline"; lang: Language; code: Arg; args: Arg[]; roots?: Arg[] }
@@ -149,9 +150,12 @@ export function codeRunBy(name: string, args: Arg[]): Run[] | undefined {
 			return otherRun(args, { short: "ec" }, ["e"], []);
 		case "pwsh":
 		case "powershell":
-			return onlyLooks(args)
-				? [{ kind: "unread", what: "PowerShell commands that look at things here" }]
-				: [{ kind: "unknown", reason: "PowerShell code is not read" }];
+			return powerShellFile(name, args);
+		case "cmd":
+			// Text that could be read is the reader's own, as with a shell.
+			return cmdRun(args).input
+				? [{ kind: "stdin", lang: "batch", args: [] }]
+				: [{ kind: "unknown", reason: "what cmd is given to run could not be followed" }];
 		case "go":
 			return goRun(args);
 		case "cargo":
@@ -202,6 +206,14 @@ export function codeRunBy(name: string, args: Arg[]): Run[] | undefined {
 	}
 }
 
+function powerShellFile(name: string, args: Arg[]): Run[] {
+	if (args.length === 1 && /^-(?:h|help|\?|version)$/i.test(args[0].text)) return [];
+	const file = powerShellRun(name, args);
+	return file?.file
+		? [{ kind: "file", lang: "powershell", path: file.file, args: file.args }]
+		: [{ kind: "unknown", reason: "this PowerShell code could not be followed" }];
+}
+
 /** Compiled languages that can be handed one source file to run: `java Main.java`, `swift x.swift`. */
 function sourceRun(name: string, args: Arg[]): Run[] {
 	if (args.every((a) => /^(?:--?(?:version|help|showversion)|-V)$/.test(a.text))) return [];
@@ -245,6 +257,8 @@ function langOf(path: string): Language {
 	if (/\.(?:py|pyw)$/i.test(path)) return "python";
 	if (/\.(?:[cm]?[jt]s|[jt]sx)$/i.test(path)) return "javascript";
 	if (/\.(?:sh|bash|zsh|ksh|command)$/i.test(path)) return "shell";
+	if (/\.ps1$/i.test(path)) return "powershell";
+	if (/\.(?:bat|cmd)$/i.test(path)) return "batch";
 	return "other";
 }
 

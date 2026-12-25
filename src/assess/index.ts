@@ -12,6 +12,7 @@
 import { quoteValue } from "../fence.ts";
 import type { CallPicture } from "../picture.ts";
 import type { NormalizedCall } from "../pipeline.ts";
+import { editsPi } from "../protect.ts";
 import { assessBash } from "./bash.ts";
 import { assessContent } from "./content.ts";
 import { strongestFloor } from "./floors.ts";
@@ -93,7 +94,7 @@ function collect(
 	picture: CallPicture | undefined,
 ): { facts: Fact[]; unresolved: boolean } {
 	if (call.kind === "bash") {
-		const found = assessBash(call.command ?? "", ctx, picture?.reading);
+		const found = assessBash(call.command ?? "", ctx, picture?.reading, picture?.scan.made);
 		if (picture) found.facts.push(...scanFacts(picture.scan));
 		return found;
 	}
@@ -143,6 +144,13 @@ function assessWrite(call: NormalizedCall, ctx: AssessContext): Fact[] {
 			});
 		}
 	}
+	if (call.filePath && editsPi(call.filePath, ctx))
+		facts.push({
+			id: "changes-pi-guru",
+			text: "changes pi's settings or extensions, which decide what pi loads and where it sends things",
+			severity: "high",
+			evidence: call.filePath,
+		});
 	const content = call.content ?? "";
 	if (call.filePath) facts.push(...assessContent(call.filePath, content, ctx));
 	for (const match of scanSecrets(content)) {

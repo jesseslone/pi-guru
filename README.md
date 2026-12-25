@@ -10,6 +10,8 @@ It’s a way to learn what the agent is doing, and to come to trust the process 
 pi install git:github.com/jesseslone/pi-guru
 ```
 
+This is the README of a test version, 0.3.2-beta.2. The line above installs the current release; see [Trying a test version](#trying-a-test-version) for this one.
+
 Then start pi as usual. By default the judge runs quietly: it approves routine low- and medium-risk changes and gates anything higher, so you are only stopped for the calls worth stopping for. When you are stopped, the gate appears with Explain first - press Enter to read what the change does, then choose Approve or Deny. Two commands to know from the start:
 
 ```
@@ -31,9 +33,9 @@ To be clear about what this is: pi-guru is a learning tool with some guardrails,
 
 ## Hard denies
 
-pi-guru has a short list of commands it always refuses. That list is checked first, before anything you approved earlier, before the judge and before the question to you, so nothing overrides it.
+pi-guru has a short list of commands it always refuses. That list is checked first, before anything you approved earlier, before the judge and before the question to you, so none of those override it. You can: pi-guru shows you what it stopped and what it would have done, and you can run it anyway by typing a short code that is new each time.
 
-It will not delete your home folder, the disk root or the project folder; write shell start-up files; add keys that grant remote login; edit crontab; or turn off certificate checks. It also refuses anything that would change or switch off pi-guru itself, such as its settings, pi's settings and extensions. You make those changes yourself, outside the agent.
+On its own it will not delete your home folder, the disk root or the project folder; write shell start-up files; add keys that grant remote login; edit crontab; or turn off certificate checks. It also refuses anything that would change or switch off pi-guru itself, such as its settings, its place in pi's settings, or pi's sign-in and trust files. For other edits to pi's settings and extensions it asks you each time. With no one there to type the code, the refusal stands.
 
 The same rules apply to a command hidden inside a script, a Makefile or a package script. And if pi-guru cannot work out what a typed command would delete or run, it treats it as high risk and asks you.
 
@@ -247,6 +249,20 @@ pi install -l /path/to/pi-guru
 
 # try it once without installing
 pi -e /path/to/pi-guru/extensions/pi-guru.ts
+```
+
+### Trying a test version
+
+Run these in a terminal, outside pi, then restart pi. Your pi-guru settings are kept either way.
+
+```
+# switch to the test version
+pi remove git:github.com/jesseslone/pi-guru
+pi install git:github.com/jesseslone/pi-guru@v0.3.2-beta.2
+
+# go back to the current release
+pi remove git:github.com/jesseslone/pi-guru
+pi install git:github.com/jesseslone/pi-guru
 ```
 
 ### Configuration

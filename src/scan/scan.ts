@@ -83,6 +83,8 @@ export interface ScriptScan {
 	dynamicTarget: boolean;
 	/** Paths the call and its scripts write, as far as they can be told; lower case. */
 	written: string[];
+	/** Files the call writes and then runs, with the text it gives them. */
+	made: ReadonlyMap<string, string>;
 	/** Every file the scan looked into. */
 	opened: string[];
 	/** Files other programs act on, and settings files that run by their name. */
@@ -133,6 +135,7 @@ export function scanCall(engine: Engine, command: string): ScriptScan {
 		unknowns: engine.unknowns,
 		dynamicTarget: false,
 		written: [...engine.written],
+		made: engine.made,
 		opened: [...engine.opened],
 		aside: [...engine.aside, ...engine.settingsFiles()],
 		notRead: engine.notRead,

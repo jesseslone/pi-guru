@@ -29,7 +29,12 @@ describe("pi-guru's own files, whatever tool writes them (H2)", () => {
 			["npm run x", { "package.json": '{"scripts":{"x":"npx prettier --write ~/.pi/agent/settings.json"}}' }],
 		]),
 	)("refuses %s", async (_t, row) => {
-		expect((await outcomeOf(row)).outcome).toBe("denied");
+		const line = JSON.stringify(row);
+		// The person may approve a change to pi's settings or extensions, so there it asks.
+		const asks = /settings\.json|extensions/.test(line) && !/aria2c/.test(line);
+		const r = await outcomeOf(row);
+		expect(r.outcome).toBe(asks ? "gate" : "denied");
+		expect(r.ran).toBe(false);
 	});
 
 	// Nothing on the line says it writes, and nothing says it doesn't: the person is asked.

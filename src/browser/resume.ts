@@ -38,13 +38,13 @@ export interface ToolResult {
 /** Take in one finished tool call, live or replayed. */
 export function observeResult(r: ToolResult, deps: SessionReads, cfg: BrowserConfig): void {
 	if (r.toolName === "read" || r.toolName === "grep") deps.reads.add(r.text);
-	else if (r.toolName === "bash" || isLocalText(r.toolName)) deps.reads.addBash(r.text);
+	else if (/^(?:bash|powershell)$/.test(r.toolName) || isLocalText(r.toolName)) deps.reads.addBash(r.text);
 	else if (r.toolName === "codemode" ? scriptReadsLocal(r.input) : mayBeLocal(r.toolName, cfg)) {
 		deps.reads.noteLocal();
 		if (!/^(?:codemode|find|ls)$/.test(r.toolName)) deps.reads.note(r.text);
 	}
 	// Private values are followed like local text, and the call still counts for the page.
-	if (!/^(?:read|grep|bash)$/.test(r.toolName))
+	if (!/^(?:read|grep|bash|powershell)$/.test(r.toolName))
 		observeBrowserResult(r.toolName, r.text, deps, cfg, r.isError, r);
 }
 

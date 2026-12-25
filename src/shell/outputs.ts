@@ -51,6 +51,8 @@ export function outputOf(c: ShellCommand, ctx: ShellContext): Values | undefined
 		case "readlink":
 		case "greadlink":
 			return operands[0]?.flatMap((v) => resolveIn(v, c.cwd, ctx.home));
+		case "cygpath":
+			return operands.length === 1 ? operands[0] : undefined;
 		case "mktemp":
 		case "gmktemp":
 			return [`${ctx.tmp ?? "/tmp"}/${TOKEN}`];

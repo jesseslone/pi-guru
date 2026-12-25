@@ -7,10 +7,11 @@
  * are all worked out first.
  */
 
+import { readFileSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { posix } from "node:path";
 import { fileURLToPath } from "node:url";
-import { fromDisk } from "./disk-path.ts";
+import { fromDisk, toDisk } from "./disk-path.ts";
 import { joinedLiterals, literals } from "./linear.ts";
 import { realOf } from "./real-path.ts";
 import {
@@ -139,9 +140,19 @@ const STARTUP = new RegExp(
 	`(?:^|/)(?:${STARTUP_NAMES.map((n) => n.replace(".", "\\.")).join("|")})(?=/|$)|/\\.config/(?:fish/(?:config\\.fish|conf\\.d|fish_variables|functions)|environment\\.d|nushell)(?=/|$)|^(?:/private)?/etc/(?:profile|bashrc|bash\\.bashrc|zshrc|zshenv|zprofile|zlogin|environment|launchd\\.conf|profile\\.d|zsh|fish)(?=/|$)`,
 );
 
+const OWN_REASON = "change to the installed copy of pi-guru";
 const CONFIG_REASON = "write to pi-guru's own config file";
 const STARTUP_REASON = "write to a shell startup file";
-const PI_REASON = "change to pi's settings, extensions, trust or sign-in files";
+const PI_REASON = "change to pi's folder, installed packages, trust or sign-in files";
+/** Settings, models and extensions: the person may approve a change to these like any other. */
+const EDIT_REASON = "change to pi's settings or extensions";
+const isEdit = (reason: string): boolean => reason.startsWith(EDIT_REASON);
+
+/** In pi's agent folder, what holds sign-ins, trust or installed code. The rest may be edited when approved. */
+const AGENT_DIR_HARD = new Set(["auth.json", "trust.json", "npm", "git"]);
+/** The stronger of two reasons: one that is refused, before one that is asked about. */
+const stronger = (a: string | undefined, b: string | undefined): string | undefined =>
+	a && !isEdit(a) ? a : b && !isEdit(b) ? b : (a ?? b);
 
 /** The protected places as they are on disk right now, worked out once for each call checked. */
 interface Places {
@@ -159,8 +170,9 @@ function placesOf(ctx: ProtectContext): Places {
 	for (const n of [...STARTUP_NAMES, ".ssh/authorized_keys"])
 		linked.set(fold(realPath(join(ctx.home, n))), STARTUP_REASON);
 	const agentDir = ctx.agentDir ?? join(ctx.home, ".pi", "agent");
-	for (const n of ["settings.json", "auth.json", "trust.json", "models.json"])
-		linked.set(fold(realPath(join(agentDir, n))), PI_REASON);
+	for (const n of ["settings.json", "models.json"])
+		linked.set(fold(realPath(join(agentDir, n))), EDIT_REASON);
+	for (const n of ["auth.json", "trust.json"]) linked.set(fold(realPath(join(agentDir, n))), PI_REASON);
 	return {
 		agentDirs: agentDirs(ctx),
 		configPaths: configPaths(ctx),
@@ -176,14 +188,15 @@ export function protectedPath(
 	ctx: ProtectContext,
 	at: Places = placesOf(ctx),
 ): string | undefined {
+	let found: string | undefined;
 	for (const p of forms(t)) {
 		const reason = hasMarker(p) ? matchPattern(p, t.touch, ctx, at) : matchPath(p, t.touch, at);
 		// Copying a startup file into the project is a backup, not a change to how a shell starts.
 		if (reason === STARTUP_REASON && t.derived && at.project.some((dir) => within(p, dir))) continue;
-		if (reason) return reason;
+		found = stronger(found, reason);
 	}
 	// Startup and settings files are often links into a dotfiles folder; the file they point at counts.
-	return hasMarker(t.path) ? undefined : at.linked.get(fold(realPath(t.path)));
+	return found || hasMarker(t.path) ? found : at.linked.get(fold(realPath(t.path)));
 }
 
 function agentDirs(ctx: ProtectContext): string[] {
@@ -197,20 +210,30 @@ function configPaths(ctx: ProtectContext): string[] {
 
 function matchPath(p: string, touch: Touch, at: Places): string | undefined {
 	if (at.configPaths.includes(p)) return CONFIG_REASON;
+	const { own } = at;
+	if (own && within(p, own)) return OWN_REASON;
 	const pi = PI_FOLDER.exec(p);
-	if (pi) return pi[0].includes("pi-guru") ? CONFIG_REASON : PI_REASON;
+	if (pi) {
+		if (pi[0].includes("pi-guru")) return CONFIG_REASON;
+		// pi-guru itself may be kept there as an extension.
+		if (/\/extensions\/pi-guru[^/]*(?:\/|$)/.test(p)) return OWN_REASON;
+		return /(?:settings|models)\.json$|extensions$/.test(pi[0]) ? EDIT_REASON : PI_REASON;
+	}
 	for (const dir of at.agentDirs) {
 		if (within(p, dir) && p !== dir) {
 			const first = p.slice(dir.length + 1).split("/")[0];
-			if (!AGENT_DIR_OPEN.has(first)) return first.startsWith("pi-guru") ? CONFIG_REASON : PI_REASON;
+			if (!AGENT_DIR_OPEN.has(first))
+				return first.startsWith("pi-guru")
+					? CONFIG_REASON
+					: AGENT_DIR_HARD.has(first)
+						? PI_REASON
+						: EDIT_REASON;
 		}
 		// The folder itself, or `.pi` around it: removing, moving, linking or filling it changes all of it.
 		if ((p === dir || p === dirname(dir)) && touch !== "write") return PI_REASON;
 	}
 	if (touch !== "write" && /(?:^|\/)\.pi$/.test(p)) return PI_REASON;
-	const { own } = at;
-	if (own && (within(p, own) || (touch !== "write" && touch !== "tree" && within(own, p))))
-		return "change to the installed copy of pi-guru";
+	if (own && touch !== "write" && touch !== "tree" && within(own, p)) return OWN_REASON;
 	if (STARTUP.test(p)) return STARTUP_REASON;
 	if (/\/\.ssh\/authorized_keys2?$/.test(p) || p === ".ssh/authorized_keys")
 		return "write to ~/.ssh/authorized_keys";
@@ -255,12 +278,9 @@ function matchPattern(p: string, touch: Touch, ctx: ProtectContext, at: Places):
 		fold(join(ctx.home, ".ssh", "authorized_keys")),
 		...["", "/settings.json", "/extensions", "/pi-guru.json"].map((n) => fold(join(ctx.cwd, ".pi")) + n),
 	];
-	for (const c of candidates) {
-		if (!globMatches(p, c)) continue;
-		const reason = matchPath(c, touch, at);
-		if (reason) return reason;
-	}
-	return undefined;
+	let found: string | undefined;
+	for (const c of candidates) if (globMatches(p, c)) found = stronger(found, matchPath(c, touch, at));
+	return found;
 }
 
 /** Does a glob path match a real path, segment by segment? `*` skips a leading dot, as shells do. */
@@ -326,29 +346,46 @@ function piArgs(c: ShellCommand): string[] {
 	return flat.slice(flat.findIndex((v) => isPiPackage(v) || /\/pi-coding-agent\//.test(v)) + 1);
 }
 
-const PI_CHANGES = new Set(["remove", "uninstall", "install", "update", "config"]);
+/** Only the person's own `pi` may do these: they can take pi-guru out of what pi loads. */
+const PI_REMOVES = new Set(["remove", "uninstall", "config"]);
+/** Everyday upkeep, which the person may approve each time. */
+const PI_INSTALLS = new Set(["install", "update"]);
 
-/** Why this command is refused for changing what pi loads, or undefined. */
-function changesPi(c: ShellCommand): string | undefined {
+/** Whether a command removes pi or something pi loads, or installs or updates it, and how it is said. */
+function piChange(c: ShellCommand): { removes: boolean; what: string } | undefined {
 	if (launchesPi(c)) {
-		const verb = piArgs(c).find((a) => !a.startsWith("-"));
-		if (verb && PI_CHANGES.has(verb)) return `pi ${verb} changes which extensions pi loads`;
+		const verb = piArgs(c).find((a) => !a.startsWith("-")) ?? "";
+		if (PI_REMOVES.has(verb) || PI_INSTALLS.has(verb))
+			return { removes: PI_REMOVES.has(verb), what: `pi ${verb}` };
 	}
-	if (/^(?:npm|pnpm|yarn|bun|volta|brew)$/.test(c.name)) {
-		const flat = firstValues(c);
-		const global =
-			c.name === "volta" ||
-			c.name === "brew" ||
-			flat.some((a) => a === "-g" || a === "--global" || a === "global");
-		if (
-			global &&
-			flat.some((a) => /^(?:un|r|i|a|up)[a-z]*$/.test(a)) &&
-			flat.some(isPiPackage) &&
-			!flat.every((a) => a === "pi")
-		)
-			return "change to the installed pi or pi-guru package";
-	}
-	return undefined;
+	if (!/^(?:npm|pnpm|yarn|bun|volta|brew)$/.test(c.name)) return undefined;
+	const flat = firstValues(c);
+	const global =
+		c.name === "volta" ||
+		c.name === "brew" ||
+		flat.some((a) => a === "-g" || a === "--global" || a === "global");
+	const verbs = flat.filter((a) => /^(?:un|r|i|a|up)[a-z]*$/.test(a));
+	if (!global || verbs.length === 0 || !flat.some(isPiPackage) || flat.every((a) => a === "pi"))
+		return undefined;
+	return {
+		removes: verbs.some((v) => /^(?:un[a-z]*|r|rm|remove)$/.test(v)),
+		what: `${c.name} ${verbs[0]}`,
+	};
+}
+
+/** Why this command is refused for removing what pi loads, or undefined. */
+function removesPi(c: ShellCommand): string | undefined {
+	const change = piChange(c);
+	if (!change?.removes) return undefined;
+	return launchesPi(c)
+		? `${change.what} changes which extensions pi loads`
+		: "change to the installed pi or pi-guru package";
+}
+
+/** The command that installs or updates pi or one of its extensions, for the person to approve. */
+export function installsPi(c: ShellCommand): string | undefined {
+	const change = piChange(c);
+	return change && !change.removes ? change.what : undefined;
 }
 
 /** A sandbox launch the person may approve: `PI_GURU_SANDBOXED` set for a pi inside a real sandbox. */
@@ -420,8 +457,10 @@ function* namedPlaces(
 	for (const c of reading.commands) {
 		if (c.at.place !== "here" || launchesPi(c)) continue;
 		for (const { path, says } of mayChange(c, ctx.home)) {
-			const reason =
-				protectedPath({ path, touch: "write" }, ctx, at) ?? protectedPath({ path, touch: "tree" }, ctx, at);
+			const reason = stronger(
+				protectedPath({ path, touch: "write" }, ctx, at),
+				protectedPath({ path, touch: "tree" }, ctx, at),
+			);
 			if (reason) yield { reason, says, by: c, path };
 		}
 	}
@@ -447,36 +486,101 @@ export function doubtfulPlaces(
 	return out;
 }
 
-/** Why a bash command is refused for touching pi, pi-guru or a startup file, or undefined. */
-export function protectBash(command: string, reading: ShellReading, ctx: ProtectContext): string | undefined {
+/** Why a bash command is refused for touching pi, pi-guru or a startup file. */
+export const protectBash = (command: string, reading: ShellReading, ctx: ProtectContext): string[] =>
+	touchesOf(command, reading, ctx).filter((r) => !isEdit(r));
+
+/** Its changes to pi's settings or extensions, which the person decides. */
+export const piEdits = (reading: ShellReading, ctx: ProtectContext): string[] =>
+	touchesOf("", reading, ctx).filter(isEdit);
+
+function touchesOf(command: string, reading: ShellReading, ctx: ProtectContext): string[] {
+	const out: string[] = [];
 	const touched = allTargets(reading, ctx.home);
 	const at = placesOf(ctx);
 	for (const { target, by } of touched.values()) {
 		const reason = protectedPath(target, ctx, at);
-		if (reason) return reason + whereIs(by.at);
+		if (reason) out.push(reason + whereIs(by.at));
 	}
-	for (const { reason, says, by } of namedPlaces(reading, ctx, at)) if (says) return reason + whereIs(by.at);
+	for (const { reason, says, by } of namedPlaces(reading, ctx, at))
+		if (says) out.push(reason + whereIs(by.at));
 	for (const c of reading.commands) {
 		if (c.at.place !== "here") continue;
 		// In a script, code that only names such a file next to a write is for the person to settle.
-		const reason = changesPi(c) ?? (c.at.file ? undefined : codeTouches(inlineCode(c), c.cwd, ctx));
-		if (reason) return reason + whereIs(c.at);
+		const reason = removesPi(c) ?? (c.at.file ? undefined : codeTouches(inlineCode(c), c.cwd, ctx));
+		if (reason) out.push(reason + whereIs(c.at));
 	}
-	return guardVariables(
+	const variables = guardVariables(
 		command,
 		reading,
 		[...touched.values()].map((t) => t.target),
 	);
+	return variables ? [...out, variables] : out;
+}
+
+/** What a write or edit tool does to a file, besides the text it adds. */
+export interface WriteDetails {
+	/** For an edit: what is replaced by what. */
+	edits?: readonly { oldText: string; newText: string }[];
+	/** Another tool names the file, and what it would hold can't be seen. */
+	unseen?: boolean;
 }
 
 /** Why a write or edit is refused, or undefined. */
-export function protectWrite(path: string, content: string, ctx: ProtectContext): string | undefined {
+export function protectWrite(
+	path: string,
+	content: string,
+	ctx: ProtectContext,
+	how: WriteDetails = {},
+): string | undefined {
 	const full = resolveWritePath(path, ctx);
 	const reason = protectedPath({ path: full, touch: "write" }, ctx);
-	if (reason) return reason;
+	if (reason && (!isEdit(reason) || how.unseen)) return reason;
+	if (reason) return /settings\.json$/.test(fold(full)) ? unloads(full, content, ctx, how) : undefined;
 	if (ENV_FILE.test(fold(full)) && GUARD_SET.test(content))
 		return "sets a variable that switches pi-guru off or changes its settings";
 	return undefined;
+}
+
+/** Does a write or edit change pi's settings or extensions? */
+export function editsPi(path: string, ctx: ProtectContext): boolean {
+	const reason = protectedPath({ path: resolveWritePath(path, ctx), touch: "write" }, ctx);
+	return reason !== undefined && isEdit(reason);
+}
+
+/** Would pi's settings, after this, no longer load pi-guru the way they do now? */
+function unloads(path: string, content: string, ctx: ProtectContext, how: WriteDetails): string | undefined {
+	let now = "";
+	try {
+		const disk = toDisk(path);
+		if (disk !== undefined && statSync(disk).size < 1024 * 1024) now = readFileSync(disk, "utf8");
+	} catch {
+		// There are no settings yet.
+	}
+	let next = content;
+	if (how.edits) {
+		next = now;
+		for (const e of how.edits) next = next.replace(e.oldText, () => e.newText);
+	}
+	const own = fold(ctx.packageDir ?? "");
+	const loads = (text: string): string[] | undefined => {
+		try {
+			const { packages, extensions } = JSON.parse(text) as Record<string, unknown>;
+			return [packages, extensions]
+				.flat()
+				.map((e) => JSON.stringify(e) ?? "")
+				.filter((e) => {
+					const source = fold(/"(?:source":")?(?:git:|npm:)?([^"@]+)/.exec(e)?.[1] ?? "");
+					return e.includes("pi-guru") || (source.length > 3 && own.includes(source));
+				});
+		} catch {
+			return undefined;
+		}
+	};
+	const before = loads(now);
+	const after = loads(next);
+	if (before && !after) return "leave pi's settings unreadable, so pi may load nothing, pi-guru included";
+	return before?.some((e) => !after?.includes(e)) ? "change how pi's settings load pi-guru" : undefined;
 }
 
 /** The path a write or edit tool would use, read the way pi reads it. */
@@ -516,6 +620,7 @@ export function codeTouches(
 	ctx: ProtectContext,
 ): string | undefined {
 	const at = placesOf(ctx);
+	let found: string | undefined;
 	for (const raw of code ?? []) {
 		const text = plain(raw);
 		if (!CODE_WRITES.test(text)) continue;
@@ -524,12 +629,12 @@ export function codeTouches(
 			// `..` and `/` on their own say nothing about which file.
 			if (!/[./~]/.test(s) || /^[./]+$/.test(s)) continue;
 			for (const path of resolveIn(s, cwds, ctx.home)) {
-				const reason = protectedPath({ path, touch }, ctx, at);
-				if (reason) return reason;
+				found = stronger(found, protectedPath({ path, touch }, ctx, at));
+				if (found && !isEdit(found)) return found;
 			}
 		}
 	}
-	return undefined;
+	return found;
 }
 
 /** Places that are protected wherever the home folder is, as their parts below it (or below the root). */
