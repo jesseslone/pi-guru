@@ -16,6 +16,7 @@ import {
 	type ProtectContext,
 	protectBash,
 	protectWrite,
+	type WriteDetails,
 	whereIs,
 } from "./protect.ts";
 import { onlyHere } from "./scan/tools.ts";
@@ -140,20 +141,32 @@ export function hardDenyBash(
 	ctx: ProtectContext = defaultProtect(process.cwd()),
 	reading: ShellReading = readCommand(command, ctx),
 ): string | undefined {
+	return hardDenials(command, rules, ctx, reading)[0];
+}
+
+/** Every reason a bash command is hard-denied for, so a person who overrides one has seen them all. */
+export function hardDenials(
+	command: string,
+	rules: CompiledRule[],
+	ctx: ProtectContext,
+	reading: ShellReading = readCommand(command, ctx),
+): string[] {
+	const out: string[] = [];
 	const proxied = reading.assigned.some(
 		(a) => /^(?:https?|all)_proxy$/i.test(a.name) && a.value.some((v) => v !== ""),
 	);
 	for (const c of reading.commands) {
 		const reason = c.at.place === "here" ? deniedCommand(c, ctx, proxied) : undefined;
-		if (reason) return reason + whereIs(c.at);
+		if (reason) out.push(reason + whereIs(c.at));
 	}
 	for (const { name, value } of reading.assigned) {
 		if (name === "NODE_TLS_REJECT_UNAUTHORIZED" && value.some((v) => v.trim() === "0"))
-			return "TLS verification disabled (NODE_TLS_REJECT_UNAUTHORIZED=0)";
+			out.push("TLS verification disabled (NODE_TLS_REJECT_UNAUTHORIZED=0)");
 		if (name === "GIT_SSL_NO_VERIFY" && value.some((v) => !/^(?:|0|false|no|off)$/i.test(v)))
-			return "TLS verification disabled (GIT_SSL_NO_VERIFY)";
+			out.push("TLS verification disabled (GIT_SSL_NO_VERIFY)");
 	}
-	return protectBash(command, reading, ctx) ?? configured(command, rules);
+	const own = configured(command, rules);
+	return [...new Set([...out, ...protectBash(command, reading, ctx), ...(own ? [own] : [])])];
 }
 
 /** Hard-deny a write or edit by its target path, and by what it would put in an environment file. */
@@ -162,8 +175,9 @@ export function hardDenyPath(
 	rules: CompiledRule[],
 	ctx: ProtectContext = defaultProtect(process.cwd()),
 	content = "",
+	how: WriteDetails = {},
 ): string | undefined {
-	return protectWrite(path, content, ctx) ?? configured(path, rules);
+	return protectWrite(path, content, ctx, how) ?? configured(path, rules);
 }
 
 /** Compile the configured hard-deny rules (regex source strings from the config). */
@@ -216,12 +230,13 @@ function wholeFolder(t: Target, ctx: ProtectContext): string | undefined {
 		const all = p.slice(slash + 1) === GLOB_STAR;
 		const folder = all ? p.slice(0, slash) || "/" : p;
 		if (hasMarker(folder) || !(t.recursive || all)) continue;
-		if (folder === "/") return "root, home, or the current directory";
-		if (folder === home || home.startsWith(`${folder}/`)) return "root, home, or the current directory";
+		if (folder === "/") return "the whole disk";
+		if (folder === home) return "your home folder";
+		if (home.startsWith(`${folder}/`)) return "a folder that holds your home folder";
 		// `rm -rf ./*` leaves the project folder and what is hidden in it; that is asked about (`touches.ts`).
 		if (all && folder === project) continue;
-		if (t.recursive && (folder === project || project.startsWith(`${folder}/`)))
-			return "root, home, or the current directory";
+		if (t.recursive && folder === project) return "the project folder";
+		if (t.recursive && project.startsWith(`${folder}/`)) return "a folder that holds the project";
 	}
 	return undefined;
 }

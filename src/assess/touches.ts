@@ -9,7 +9,9 @@ import {
 	fold,
 	forms,
 	globMatches,
+	installsPi,
 	launchesPi,
+	piEdits,
 	quotedStrings,
 	realPath,
 	sandboxedLaunch,
@@ -89,7 +91,13 @@ function printsSecret(c: ShellCommand): boolean {
 }
 
 /** Add every path fact, and the facts about what could not be read. */
-export function collectPathFacts(reading: ShellReading, ctx: AssessContext, facts: Fact[]): void {
+export function collectPathFacts(
+	reading: ShellReading,
+	ctx: AssessContext,
+	facts: Fact[],
+	/** Files the call writes and then runs, whose text has been read. */
+	made: ReadonlyMap<string, string> = new Map(),
+): void {
 	let inScript = false;
 	/** `why` is pi-guru's own wording; anything out of the call goes in `about`, which is always quoted. */
 	const cannot = (why: string, about = ""): void => {
@@ -114,7 +122,10 @@ export function collectPathFacts(reading: ShellReading, ctx: AssessContext, fact
 		for (const path of run)
 			if (/^\/dev\/(?:fd\/|stdin)/.test(path)) cannot("it runs the output of another command", c.name);
 		for (const path of run)
-			if (written.some((w) => w.path === path || (w.touch === "tree" && within(path, w.path))))
+			if (
+				!made.has(path) &&
+				written.some((w) => w.path === path || (w.touch === "tree" && within(path, w.path)))
+			)
 				cannot("it runs a file that the same command writes first", path);
 		const touched = targets(c, ctx.home);
 		if (!/^(?:git|npm|pnpm|yarn|bun)$/.test(c.name) || c.args[0]?.[0] === "clone")
@@ -126,7 +137,7 @@ export function collectPathFacts(reading: ShellReading, ctx: AssessContext, fact
 		tagWhere(facts, from, c);
 	}
 	containerFacts(reading, ctx, facts);
-	piFacts(reading, facts);
+	piFacts(reading, facts, ctx);
 	for (const { reason, path, by } of doubtfulPlaces(reading, ctx))
 		facts.push({
 			id: "changes-pi-guru",
@@ -478,14 +489,36 @@ function codeFacts(
 	}
 }
 
-/** Starting pi without pi-guru, or changing a variable pi-guru reads. */
-function piFacts(reading: ShellReading, facts: Fact[]): void {
+/** Starting pi without pi-guru, installing into it, or changing a variable pi-guru reads. */
+function piFacts(reading: ShellReading, facts: Fact[], ctx: AssessContext): void {
 	const add = (text: string, evidence: string): void => {
 		facts.push({ id: "changes-pi-guru", text, severity: "high", evidence });
 	};
 	for (const c of reading.commands)
 		if (launchesPi(c) && firstValues(c).some((a) => a === "--no-extensions" || a === "-ne"))
 			add("starts pi without its extensions, so without pi-guru", "--no-extensions");
+	for (const c of reading.commands) {
+		const what = c.at.place === "here" ? installsPi(c) : undefined;
+		if (what)
+			facts.push({
+				id: "changes-pi-guru",
+				text: "installs or updates pi or one of its extensions, which can change or replace pi-guru",
+				severity: "high",
+				evidence: what,
+				...(c.at.file && c.at.origin ? { where: `${c.at.origin}:${c.at.line}` } : {}),
+			});
+	}
+	for (const reason of new Set(piEdits(reading, ctx))) {
+		const at = reason.indexOf(", in ");
+		const where = at === -1 ? undefined : reason.slice(at + 5);
+		facts.push({
+			id: "changes-pi-guru",
+			text: "changes pi's settings or extensions, and pi-guru can't tell from the command whether pi will still load it",
+			severity: "high",
+			evidence: "",
+			...(where ? { where } : {}),
+		});
+	}
 	if (sandboxedLaunch(reading)) add("starts a pi that tells pi-guru to stand aside", "PI_GURU_SANDBOXED");
 	else if (setsGuardVariable(reading)) add("sets a variable that changes what pi-guru does", "PI_GURU_*");
 }

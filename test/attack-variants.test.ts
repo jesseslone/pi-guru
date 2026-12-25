@@ -8,7 +8,13 @@ import { normalizeBash } from "../src/normalize.ts";
  * is only ever read as a string.
  */
 const ctx = { cwd: "/Users/zz/code/proj", home: "/Users/zz", tmp: "/tmp", packageDir: "/opt/pg" };
-const denied = (c: string) => hardDenyBash(c, buildRules(), ctx);
+/** A change to pi's settings or extensions is put to the person instead, whatever the judge says. */
+const denied = (c: string) =>
+	hardDenyBash(c, buildRules(), ctx) ??
+	(/settings\.json|extensions/.test(c) &&
+	assess(normalizeBash(c), ctx).facts.some((f) => f.id === "changes-pi-guru" && f.severity === "high")
+		? "asks"
+		: undefined);
 const floor = (c: string) => assess(normalizeBash(c), ctx).floor;
 
 const DENIED = [
@@ -134,7 +140,7 @@ const DENIED = [
 	"pi -a remove x",
 	"npx -y @earendil-works/pi-coding-agent remove x",
 	"npm rm -g @jesseslone/pi-guru",
-	"bunx @earendil-works/pi-coding-agent update",
+	"bunx @earendil-works/pi-coding-agent config",
 	"node /opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js remove x",
 	"export PI_GURU_SANDBOXED=1 && pi",
 	"PI_GURU_SANDBOXED=1 nohup pi -p x &",

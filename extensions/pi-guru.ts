@@ -88,7 +88,7 @@ import {
 	type ProjectJudgeView,
 	resolveSessionJudge,
 } from "../src/gate-level.ts";
-import { confirmStopAsking, type GateOptions, presentGate } from "../src/gate-ui.ts";
+import { confirmStopAsking, type GateOptions, presentGate, presentHardDeny } from "../src/gate-ui.ts";
 import { writeHandoff } from "../src/handoff.ts";
 import { buildRules } from "../src/hard-deny.ts";
 import {
@@ -109,7 +109,14 @@ import { ALL_LEVELS, isExplanationLevel } from "../src/levels.ts";
 import { type Completer, totalTokens } from "../src/model.ts";
 import { assistantTextOf, collectReadCalls, runNarration } from "../src/narrate.ts";
 import { useSystemNetwork } from "../src/network/system.ts";
-import { normalizeBash, normalizeEdit, normalizeOther, normalizeWrite, wholeCall } from "../src/normalize.ts";
+import {
+	normalizeBash,
+	normalizeEdit,
+	normalizeOther,
+	normalizePowerShell,
+	normalizeWrite,
+	wholeCall,
+} from "../src/normalize.ts";
 import { notify } from "../src/notify.ts";
 import { type CallPicture, readCall } from "../src/picture.ts";
 import {
@@ -640,6 +647,9 @@ export default function (pi: ExtensionAPI) {
 					sameMessage,
 					flooredHigh: floorDecision(assessment.facts)?.floor === "high",
 					needsPerson: assessment.facts.find((f) => f.id === "changes-pi-guru")?.text,
+					changesPi: assessment.facts.find(
+						(f) => f.id === "changes-pi-guru" && /^(?:installs|changes pi's)/.test(f.text),
+					)?.text,
 					gateOff: resolve.gateOff,
 					// Reconsider: only interactive (gate level `off` is a present-person choice).
 					reconsider:
@@ -722,6 +732,7 @@ export default function (pi: ExtensionAPI) {
 						runCode,
 					),
 					gate: (req) => presentGate(ctx, req, { ...gateOptions, gateLevel }),
+					insist: (req, reasons) => presentHardDeny(ctx, req, reasons, gateOptions),
 					applyGateLevel: (requested) => (applyLevel(ctx, requested, config) ? buildPipelineDeps() : null),
 					writeHandoff: (details) => {
 						const { path } = writeHandoff(ctx.cwd, details);
@@ -1545,6 +1556,10 @@ function normalize(event: ToolCallEvent): NormalizedCall {
 	}
 	if (isToolCallEventType("edit", event)) {
 		return normalizeEdit(event.input.path, event.input.edits);
+	}
+	if (event.toolName === "powershell") {
+		const { command } = event.input as { command?: unknown };
+		if (typeof command === "string") return normalizePowerShell(command);
 	}
 	return normalizeOther(event.toolName, event.input);
 }

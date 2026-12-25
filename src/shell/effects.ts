@@ -261,7 +261,7 @@ function mayBeFolder(path: string): boolean {
 const READ_ONLY = words(
 	`: [ [[ test true false echo printf cat bat tac head tail less more grep egrep fgrep zgrep rg ag ack cut wc nl diff colordiff
 	delta cmp comm ls ll eza exa stat file basename dirname realpath readlink which type whence whereis command md5 md5sum
-	shasum sha1sum sha224sum sha256sum sha384sum sha512sum b2sum cksum sum hexdump od strings sleep kill wait export set unset
+	cygpath shasum sha1sum sha224sum sha256sum sha384sum sha512sum b2sum cksum sum hexdump od strings sleep kill wait export set unset
 	shift read return exit break continue jobs fg bg cd pushd popd pwd date cal id whoami groups uname hostname env printenv
 	shellcheck tsc mypy pyright flake8 pylint ps pgrep du df free uptime lsof open xdg-open code cursor subl man info help say
 	pbcopy column fold fmt rev paste tr expand unexpand seq expr bc fx jless source . eval trap alias hash umask ulimit exec
@@ -449,4 +449,16 @@ export function runs(c: ShellCommand, home: string): string[] {
 /** Does it run a named script out of `package.json`? */
 export function runsPackageScript(c: ShellCommand): boolean {
 	return runsOf(c).some((r) => r.kind === "package-script" && r.names[1] !== "install" && !r.fallback);
+}
+
+/** `cat > file <<EOF`: the file and all it will hold. Undefined when either can't be told from the command. */
+export function writtenText(c: ShellCommand): { path: string; text: string } | undefined {
+	if (c.name !== "cat" || c.wrappers.length > 0 || c.redirects.length !== 1) return undefined;
+	if (!c.args.every((a) => a.length === 1 && a[0] === "-")) return undefined;
+	const [{ operator, target, fd }] = c.redirects;
+	const { text, files, from } = c.stdin ?? {};
+	if (!/^>\|?$/.test(operator) || (fd ?? 1) !== 1 || files || from) return undefined;
+	if (target.length !== 1 || text?.length !== 1 || hasMarker(target[0]) || hasMarker(text[0]))
+		return undefined;
+	return { path: target[0], text: text[0] };
 }

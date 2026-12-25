@@ -31,9 +31,9 @@ To be clear about what this is: pi-guru is a learning tool with some guardrails,
 
 ## Hard denies
 
-pi-guru has a short list of commands it always refuses. That list is checked first, before anything you approved earlier, before the judge and before the question to you, so nothing overrides it.
+pi-guru has a short list of commands it always refuses. That list is checked first, before anything you approved earlier, before the judge and before the question to you, so none of those override it. You can: pi-guru shows you what it stopped and what it would have done, and you can run it anyway by typing a short code that is new each time.
 
-It will not delete your home folder, the disk root or the project folder; write shell start-up files; add keys that grant remote login; edit crontab; or turn off certificate checks. It also refuses anything that would change or switch off pi-guru itself, such as its settings, pi's settings and extensions. You make those changes yourself, outside the agent.
+On its own it will not delete your home folder, the disk root or the project folder; write shell start-up files; add keys that grant remote login; edit crontab; or turn off certificate checks. It also refuses anything that would change or switch off pi-guru itself, such as its settings, its place in pi's settings, or pi's sign-in and trust files. For other edits to pi's settings and extensions it asks you each time. With no one there to type the code, the refusal stands.
 
 The same rules apply to a command hidden inside a script, a Makefile or a package script. And if pi-guru cannot work out what a typed command would delete or run, it treats it as high risk and asks you.
 

@@ -83,6 +83,7 @@ export function assessBash(
 	command: string,
 	ctx: AssessContext,
 	reading: ShellReading = readCommand(command, ctx),
+	made?: ReadonlyMap<string, string>,
 ): BashAssessment {
 	const facts: Fact[] = [];
 	const broken = (parseShell(command).errors?.length ?? 0) > 0;
@@ -104,7 +105,7 @@ export function assessBash(
 		collectPipeFacts(c, facts);
 		tagWhere(facts, from, c);
 	}
-	collectPathFacts(reading, ctx, facts);
+	collectPathFacts(reading, ctx, facts, made);
 
 	return { facts: dedupe(facts), unresolved };
 }
