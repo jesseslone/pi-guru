@@ -16,12 +16,12 @@
 import type { SessionAllows } from "./allows.ts";
 import type { BrowserStageResult } from "./browser/browser.ts";
 import type { CommandWords } from "./classify.ts";
-import { type BlockedNext, blockedReason } from "./denial.ts";
+import { type BlockedNext, blockedReason, DEFAULT_DENY_REASON } from "./denial.ts";
 import type { GateLevel } from "./gate-level.ts";
 import type { GateRequest, GateResult } from "./gate-ui.ts";
 import type { HandoffDetails } from "./handoff.ts";
 import type { CompiledRule, HardDenyRule } from "./hard-deny.ts";
-import { hardDenyBash, hardDenyPath } from "./hard-deny.ts";
+import { hardDenials, hardDenyPath } from "./hard-deny.ts";
 import { defaultProtect, type ProtectContext } from "./protect.ts";
 import type { ReconsiderResult } from "./reconsider.ts";
 import { redactSecrets } from "./redact.ts";
@@ -54,6 +54,8 @@ export interface NormalizedCall {
 	 * `detail` it is never clipped, so a secret past the preview limit is still scanned.
 	 */
 	content?: string;
+	/** For an edit: what is replaced by what. */
+	edits?: readonly { oldText: string; newText: string }[];
 	/** The raw tool input, for an `other` call — read by the browser stage. */
 	input?: unknown;
 	/** The files a browser tool would run as a script, with their text, or without it when unreadable. */
@@ -200,6 +202,11 @@ export interface PipelineDeps {
 	reconsider?: (call: NormalizedCall) => Promise<ReconsiderResult>;
 	gate: (req: GateRequest) => Promise<GateResult>;
 	/**
+	 * Show the person a hard deny with every reason for it. "approve" only when they typed the code it
+	 * shows. Without it, or with no person there, a hard deny is final.
+	 */
+	insist?: (req: GateRequest, reasons: readonly string[]) => Promise<GateResult>;
+	/**
 	 * Apply a new session gate level chosen at the gate's second menu and return the
 	 * deps to re-evaluate the pending call under it — so the re-evaluation runs through the same
 	 * pipeline. Returns `null` when the change did not take effect (e.g. an auto level with no
@@ -207,6 +214,8 @@ export interface PipelineDeps {
 	 * by the extension, which owns the session level; absent in unit tests that never change it.
 	 */
 	applyGateLevel?: (level: GateLevel) => PipelineDeps | null;
+	/** The change to pi, its settings or its extensions this call makes, when it makes one. */
+	changesPi?: string;
 	/** Returns where the note was written, or undefined when it could not safely be. */
 	writeHandoff: (details: HandoffDetails) => string | undefined;
 	appendEntry: (kind: EntryKind, data: EntryData) => void;
@@ -238,13 +247,16 @@ export async function runPipeline(
 	// Hard deny — deterministic tripwire on the parsed commands and resolved paths.
 	// Computed up front so the sandbox and normal branches share it.
 	const protect = deps.protect ?? defaultProtect(deps.cwd);
-	const denied =
+	const denials =
 		call.kind === "bash"
-			? hardDenyBash(call.command ?? "", deps.rules, protect, deps.reading)
+			? hardDenials(call.command ?? "", deps.rules, protect, deps.reading)
 			: [
-					call.filePath ? hardDenyPath(call.filePath, deps.rules, protect, call.content) : undefined,
-					...(call.filePaths ?? []).map((p) => hardDenyPath(p, deps.rules, protect)),
-				].find((reason) => reason !== undefined);
+					call.filePath
+						? hardDenyPath(call.filePath, deps.rules, protect, call.content, { edits: call.edits })
+						: undefined,
+					...(call.filePaths ?? []).map((p) => hardDenyPath(p, deps.rules, protect, "", { unseen: true })),
+				].filter((reason) => reason !== undefined);
+	const [denied] = denials;
 
 	// 0. Sandbox declared. A launcher confined this run at the OS level, so pi-guru
 	//    stands aside: skip the gate and the judge, write no stop handoff. Hard denies still
@@ -277,6 +289,18 @@ export async function runPipeline(
 				return block(b.reason);
 			}
 		}
+		// A sandbox is no person, and these need one.
+		if (deps.changesPi) {
+			const reason = `pi-guru: only a person can approve this: it ${deps.changesPi}`;
+			deps.appendEntry("hard-deny", {
+				toolName: call.toolName,
+				detail: redactSecrets(call.detail),
+				outcome: "denied (needs the person)",
+				reason,
+				timestamp: now,
+			});
+			return block(reason);
+		}
 		deps.appendEntry("standdown", {
 			toolName: call.toolName,
 			detail: `pi-guru is standing aside: a sandbox launcher declared OS confinement. The gate and judge are off for this run; hard denies still apply.`,
@@ -291,8 +315,24 @@ export async function runPipeline(
 	//    does NOT terminate the turn: a false-positive-prone rule must let the
 	//    agent explain and try something else. With no person present (and no sandbox declared)
 	//    it still leaves a secret-redacted stop handoff so the stop is never silent.
-	if (denied) {
-		const reason = `pi-guru hard deny: ${denied}`;
+	let insisted = false;
+	let personSaid = "";
+	if (denied && deps.hasUI && deps.insist) {
+		const answer = await deps.insist(gateRequest(call), denials);
+		insisted = answer.decision === "approve";
+		if (insisted)
+			deps.appendEntry("decision", {
+				toolName: call.toolName,
+				detail: call.detail,
+				outcome: "run anyway (the person typed the code)",
+				reason: `pi-guru hard deny, overridden: ${denials.join("; ")}`,
+				timestamp: now,
+			});
+		else if (answer.decision === "deny" && answer.reason !== DEFAULT_DENY_REASON)
+			personSaid = ` (the person said: ${answer.reason.replace(/^pi-guru: /, "")})`;
+	}
+	if (denied && !insisted) {
+		const reason = `pi-guru hard deny: ${denied}${personSaid}`;
 		const attempted = redactSecrets(call.detail);
 		const handoffPath = deps.hasUI
 			? undefined
@@ -351,6 +391,9 @@ export async function runPipeline(
 			return refuse("denied (untrusted site)", site.reason);
 		}
 	}
+
+	// The person has just decided this very call, knowing what it does. Only where it connects was still open.
+	if (insisted) return undefined;
 
 	// 1.4. A codemode script that is only calls checked on their own.
 	if (deps.checkedInside) return undefined;
@@ -460,11 +503,7 @@ export async function runPipeline(
 	}
 
 	// 5. Gate — ask a person, showing the judge's verdict in the header when present.
-	const result = await deps.gate({
-		title: call.title,
-		detail: (call.full ?? call.detail) + (call.runs ? `\n\n${call.runs}` : ""),
-		header,
-	});
+	const result = await deps.gate({ ...gateRequest(call), header });
 	// The person changed the session gate level from the second menu: apply it and
 	// re-evaluate this same call under the new level through the pipeline — an auto level judges it,
 	// off approves it. A `null` from `applyGateLevel` (the change did not take effect) re-runs under
@@ -503,6 +542,11 @@ export async function runPipeline(
 	});
 	return undefined;
 }
+
+const gateRequest = (call: NormalizedCall): GateRequest => ({
+	title: call.title,
+	detail: (call.full ?? call.detail) + (call.runs ? `\n\n${call.runs}` : ""),
+});
 
 function matchesAllow(
 	call: NormalizedCall,

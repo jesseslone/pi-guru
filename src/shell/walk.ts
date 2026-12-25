@@ -14,6 +14,7 @@
  */
 
 import type { AssignmentPrefix, Command, Node, Redirect, Statement, Word, WordPart } from "unbash";
+import { onWindows } from "../disk-path.ts";
 import { Budget } from "../scan/budget.ts";
 import { fromText, toArg, toText, toValues } from "./argv.ts";
 import { outputOf } from "./outputs.ts";
@@ -46,6 +47,8 @@ import { isWrapper, type Unwrapped, unwrap } from "./wrappers.ts";
 export interface ShellRedirect {
 	operator: string;
 	target: Values;
+	/** The number in `2> file`. */
+	fd?: number;
 }
 
 /** What a command reads on stdin: known text, or named files; neither when it can't be told. */
@@ -550,7 +553,11 @@ export class Reader {
 		const from = this.assigned.length;
 		body();
 		mergeInto(state, before);
-		if (depth < 4 && (this.assigned.length > from || state.cwd !== before.cwd)) body();
+		if (depth < 4 && (this.assigned.length > from || state.cwd !== before.cwd)) {
+			body();
+			// It may also not have run at all.
+			mergeInto(state, before);
+		}
 	}
 
 	/** A compound command with its own redirects: record them as a command with no name. */
@@ -615,7 +622,7 @@ export class Reader {
 					if (net) this.host.connects(toText(net[1]), state);
 					else if (r.operator !== "<" && !t.startsWith("/dev/")) this.host.wrote(toText(t), state);
 				}
-			list.push({ operator: r.operator, target });
+			list.push({ operator: r.operator, target, fd: r.fileDescriptor });
 		}
 		return { list, stdin };
 	}
@@ -1330,6 +1337,8 @@ export class Reader {
 			case "BASH_SOURCE":
 				return [state.at.file && state.at.origin ? (state.at.script ?? state.at.origin) : TOKEN];
 		}
+		const folder = onWindows() ? WINDOWS_FOLDERS[name.toUpperCase()] : undefined;
+		if (folder) return [folder(this.ctx)];
 		const known = Object.hasOwn(TOOL_FOLDERS, name) ? TOOL_FOLDERS[name] : undefined;
 		if (known) return [`${this.ctx.home}/${known}`];
 		return TOKEN_VARIABLES.has(name) ? [TOKEN] : [UNKNOWN];
@@ -1397,6 +1406,20 @@ const NESTED =
 
 /** Variables that hold a short word with no slash in it. */
 const TOKEN_VARIABLES = words("? $ ! # - RANDOM SECONDS LINENO UID EUID HOSTNAME PPID EPOCHSECONDS");
+
+/** Folders Windows itself names, wherever this machine keeps them. */
+const WINDOWS_FOLDERS: Record<string, ((ctx: ShellContext) => string) | undefined> = {
+	TEMP: (c) => c.tmp ?? "/tmp",
+	TMP: (c) => c.tmp ?? "/tmp",
+	USERPROFILE: (c) => c.home,
+	APPDATA: (c) => `${c.home}/AppData/Roaming`,
+	LOCALAPPDATA: (c) => `${c.home}/AppData/Local`,
+	PROGRAMFILES: () => "/c/Program Files",
+	PROGRAMDATA: () => "/c/ProgramData",
+	SYSTEMROOT: () => "/c/Windows",
+	WINDIR: () => "/c/Windows",
+	CD: () => ".",
+};
 
 /** Variables a version manager sets to its own folder under home. */
 const TOOL_FOLDERS: Record<string, string> = {

@@ -5,8 +5,10 @@
  * see through a wrapper because the reader does.
  */
 
-import { type Arg, arg, toArg, toValues } from "./argv.ts";
+import { type Arg, arg, isOpaque, toArg, toValues } from "./argv.ts";
+import { cmdRun, fromBatch } from "./batch.ts";
 import { type FlagSpec, has, readFlags, valuesOf } from "./flags.ts";
+import { fromPowerShell, powerShellRun } from "./powershell.ts";
 import { joinWords, words } from "./values.ts";
 
 export interface Unwrapped {
@@ -57,6 +59,7 @@ const WRAPPERS: Record<string, Wrapper> = {
 	pkexec: { long: ["user"] },
 	env: { short: "uCSP", long: ["unset", "chdir", "split-string"], env: true },
 	nohup: {},
+	winpty: { inline: true },
 	setsid: {},
 	nice: { short: "n", long: ["adjustment"] },
 	ionice: { short: "cnpPu", long: ["class", "classdata"] },
@@ -731,7 +734,28 @@ function fromPackageManager(args: Arg[]): Unwrapped | undefined {
 
 type Special = (args: Arg[]) => Unwrapped | undefined;
 
+/** Code of another shell, once it reads as this one's. */
+const translated = (code: string, text: string | undefined): Unwrapped | undefined =>
+	text === undefined
+		? undefined
+		: {
+				shell: [arg(text)],
+				...(isOpaque(code) ? { unreadable: "the command runs text that is only known at run time" } : {}),
+			};
+const fromPwsh =
+	(name: string): Special =>
+	(args) => {
+		const code = powerShellRun(name, args)?.code;
+		return code && translated(code.text, fromPowerShell(code.text));
+	};
+
 const SPECIAL: Record<string, Special> = {
+	powershell: fromPwsh("powershell"),
+	pwsh: fromPwsh("pwsh"),
+	cmd: (args) => {
+		const { code } = cmdRun(args);
+		return code && translated(code.text, fromBatch(code.text));
+	},
 	find: fromFind,
 	gfind: fromFind,
 	fd: fromFd,

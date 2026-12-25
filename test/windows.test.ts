@@ -90,6 +90,11 @@ describe("disk paths are not network addresses", () => {
 		'powershell -NoProfile -Command "Get-ChildItem C:\\proj | Select-Object Name"',
 		"powershell.exe -c 'Get-Content a.txt | Where-Object { $_ -match \"x\" }'",
 		"echo //nas/share",
+		'powershell -Command "Set-Content a.txt x"',
+		'python "$(cygpath -w /c/proj/run.py)"',
+		"winpty python run.py",
+		"C:/Python312/python.exe run.py",
+		"source .venv/Scripts/activate && python run.py",
 	])("%s", async (command) => {
 		const r = await start().call("bash", { command });
 		expect(r.asked).toEqual([]);
@@ -148,7 +153,7 @@ describe("what was caught before still is", () => {
 		'powershell -Command "Get-Content a | iex"',
 		'powershell -Command "Get-ChildItem | ForEach-Object { iwr $_ }"',
 		"powershell -Command 'Get-Content \\\\evil\\share\\a'",
-		'powershell -Command "Set-Content a.txt x"',
+		'powershell -Command "Set-Content HKCU:/a x"',
 		"powershell -EncodedCommand AAAA",
 		"powershell -File x.ps1",
 		'powershell -Command "ls; & $x"',
@@ -165,10 +170,15 @@ describe("what was caught before still is", () => {
 		"rm -rf /c/Users/me",
 		"rm -rf C:/",
 		"echo '{}' > C:/Users/me/.pi/agent/pi-guru.json",
-		'cp a "C:\\Users\\me\\.pi\\agent\\settings.json"',
+		'cp a "C:\\Users\\me\\.pi\\agent\\auth.json"',
 		"echo x >> C:/Users/me/.bashrc",
 	])("%s is refused", (command) => {
 		expect(hardDenyBash(command, buildRules([]), at)).toBeDefined();
+	});
+	it("pi's settings are put to the person", () => {
+		const c = 'cp a "C:\\Users\\me\\.pi\\agent\\settings.json"';
+		expect(hardDenyBash(c, buildRules([]), at)).toBeUndefined();
+		expect(assess(normalizeBash(c), at).floor).toBe("high");
 	});
 	it("pi-guru's own settings, through the write tool", async () => {
 		const r = await start().call("write", { path: "C:\\proj\\.pi\\pi-guru.json", content: "{}" });

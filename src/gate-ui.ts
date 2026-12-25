@@ -17,8 +17,10 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DynamicBorder, getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import { Container, Markdown, type SelectItem, type SelectList, Text } from "@earendil-works/pi-tui";
 import { agentText, dialogText, ownText, PartsView, type TextPart } from "./agent-text.ts";
+import { DEFAULT_DENY_REASON } from "./denial.ts";
 import type { ExplainStep } from "./explain.ts";
 import type { GateLevel } from "./gate-level.ts";
+import { newCode, whatWasStopped } from "./insist.ts";
 import type { SpokenLevel } from "./levels.ts";
 import { menuSelectList } from "./menu.ts";
 import { presentPager } from "./pager.ts";
@@ -32,7 +34,8 @@ export type GateChoice =
 	| "approve-session"
 	| "deny"
 	| "deny-reason"
-	| "change-level";
+	| "change-level"
+	| "insist";
 
 export interface GateItem {
 	value: GateChoice;
@@ -88,6 +91,13 @@ const CHANGE_LEVEL_ITEM: GateItem = {
 	description: "Let the judge approve, or stop asking, this session",
 };
 
+/** The last choice at a hard deny, never the default. */
+const INSIST_ITEM: GateItem = {
+	value: "insist",
+	label: "Run it anyway…",
+	description: "Asks you to type a code first",
+};
+
 /** How much of a call the gate shows before it offers "View the whole call". */
 const GATE_LIMITS: PreviewLimits = { headLines: 14, tailLines: 6, headChars: 1200, tailChars: 500 };
 
@@ -120,11 +130,10 @@ export function gateItems(explain = false, startLevel?: SpokenLevel, changeLevel
 function defaultIndex(items: GateItem[], explained: boolean): number {
 	const wantExplain = !explained && items[0]?.value === "explain";
 	if (wantExplain) return 0;
-	const i = items.findIndex((it) => it.value === "approve");
+	// At a hard deny there is no Approve, and the safe choice is the default.
+	const i = items.findIndex((it) => it.value === "approve" || it.value === "deny");
 	return i === -1 ? 0 : i;
 }
-
-const DEFAULT_DENY_REASON = "pi-guru: denied at the gate";
 
 /** Present the gate and return the normalized decision. Cancelling counts as Deny (fail-safe). */
 export async function presentGate(
@@ -132,9 +141,22 @@ export async function presentGate(
 	request: GateRequest,
 	opts: GateOptions = {},
 ): Promise<GateResult> {
+	return present(ctx, request, opts, false);
+}
+
+async function present(
+	ctx: GateContext,
+	request: GateRequest,
+	opts: GateOptions,
+	hard: boolean,
+): Promise<GateResult> {
 	const whole = visibleRequest(request);
 	const { ends, hidden } = previewText(whole.detail, GATE_LIMITS);
-	const items = gateItems(Boolean(opts.explainer), opts.startLevel, true);
+	const items = gateItems(Boolean(opts.explainer), opts.startLevel, !hard);
+	if (hard) {
+		const kept = items.filter((it) => it.value !== "approve" && it.value !== "approve-session");
+		items.splice(0, items.length, ...kept, INSIST_ITEM);
+	}
 	if (hidden) items.splice(opts.explainer ? 1 : 0, 0, viewItem(hidden));
 	const all = [agentText(whole.detail)];
 	const shown: ShownRequest = {
@@ -156,6 +178,10 @@ export async function presentGate(
 			else shown.parts = all;
 			continue;
 		}
+		if (choice === "insist") {
+			if (await confirmInsist(ctx)) return { decision: "approve" };
+			continue;
+		}
 		if (choice !== "change-level") return interpret(ctx, choice);
 
 		const level = await presentLevelMenu(ctx, opts.gateLevel ?? "ask");
@@ -163,6 +189,25 @@ export async function presentGate(
 		if (level === "off" && !(await confirmStopAsking(ctx))) continue; // off needs the typed phrase
 		return { decision: "change-level", level };
 	}
+}
+
+/** Present a hard deny: the same prompt, where running it takes a code that is new each time. */
+export async function presentHardDeny(
+	ctx: GateContext,
+	request: GateRequest,
+	reasons: readonly string[],
+	opts: GateOptions = {},
+): Promise<GateResult> {
+	return present(ctx, { ...request, header: whatWasStopped(reasons) }, opts, true);
+}
+
+/** True when the person typed the code they were shown. */
+async function confirmInsist(ctx: GateContext): Promise<boolean> {
+	const code = newCode();
+	const typed = await ctx.ui.input(`To run it anyway, type ${code}`, "");
+	if (typed?.trim().toLowerCase() === code) return true;
+	if (typed?.trim()) ctx.ui.notify("pi-guru: that code didn't match, so nothing ran", "warning");
+	return false;
 }
 
 /** The request as the gate shows it, with its parts marked by who wrote them. */

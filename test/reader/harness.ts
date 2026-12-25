@@ -54,6 +54,8 @@ export interface Session {
 	pick: string;
 	/** Instead of {@link pick}: the choice, from what is asked. */
 	choose?: (title: string, options: string[]) => string | undefined;
+	/** What the person types when asked for text; `stop asking` without it. */
+	type?: (question: string) => string | undefined;
 	put(files: Files): void;
 	message(...calls: Call[]): Promise<Result[]>;
 	bash(command: string): Promise<Result>;
@@ -131,10 +133,11 @@ export async function open(
 		ui: {
 			notify() {},
 			setStatus() {},
-			input: async () => "stop asking",
+			input: async (question: string) => (s.type ? s.type(question) : "stop asking"),
 			select: async (title: string, options: string[]) => {
 				dialogs.push(title);
 				if (s.choose) return s.choose(title, options);
+				if (dialogs.length > 20) return undefined;
 				return options.find((x) => x.startsWith(s.pick)) ?? options.find((x) => x.startsWith("Deny"));
 			},
 		},

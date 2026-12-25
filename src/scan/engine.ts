@@ -17,8 +17,11 @@ import { fromDisk, namedShare, onWindows, shareServer, toDisk } from "../disk-pa
 import { quoteValue } from "../fence.ts";
 import { AFTER_URL, trimEnd, upTo } from "../linear.ts";
 import { type Arg, arg, isOpaque, joinPath, toArg, toText, toValues } from "../shell/argv.ts";
+import { fromBatch } from "../shell/batch.ts";
+import { writtenText } from "../shell/effects.ts";
 import { readFlags, valuesOf } from "../shell/flags.ts";
 import { djangoCommand, handedBy } from "../shell/handed.ts";
+import { fromPowerShell } from "../shell/powershell.ts";
 import {
 	codeRunBy,
 	type Language,
@@ -154,7 +157,7 @@ export interface Unknown {
 /** Commands that never change a file they are given, short of a redirect. */
 const READS_ONLY = new Set(
 	`: [ [[ test true false echo printf cat tac head tail less more bat grep egrep fgrep rg ag ack cut uniq wc nl diff cmp
-	comm ls eza tree stat file touch chmod chown basename dirname realpath readlink which type jq md5 md5sum shasum sha1sum
+	comm ls eza tree stat file cygpath touch chmod chown basename dirname realpath readlink which type jq md5 md5sum shasum sha1sum
 	sha256sum cksum hexdump xxd od strings sleep kill wait export set unset cd pwd date id whoami uname hostname env
 	shellcheck prettier eslint biome tsc mypy pyright ruff black flake8 pylint pytest vitest jest docker ssh ps du df`.split(
 		/\s+/,
@@ -168,6 +171,9 @@ const SETTINGS_FILE =
 /** Signs that a script writes files itself. */
 const WRITES =
 	/\bwrite\w*\s*\(|\bopen\s*\([^)\n]{0,500}["'][wax]|\b(?:copy|rename|move|symlink)\w*\s*\(|(?:^|\s)\d?>{1,2}\s*["'$\w./]|\b(?:tee|cp|mv|ln|install)\s|\bsed\s+-i/m;
+
+/** Where Python keeps installed packages, which are not read whichever way they are found. */
+const LIBRARIES = /\/(?:site|dist)-packages$/;
 
 /** Commands whose arguments are text to show or look for, not places. */
 const TEXT_ARGS = words("echo printf grep egrep fgrep rg ag ack sed awk gawk jq yq");
@@ -202,6 +208,12 @@ export class Engine implements ReaderHost {
 
 	/** Every path the call itself writes, resolved and in lower case. */
 	readonly written = new Set<string>();
+	/** What the call puts in a file it writes, by path in lower case, while nothing else has changed that file. */
+	private readonly texts = new Map<string, string>();
+	/** The file last written, and the text it held before; undefined when it was not written before. */
+	private lastWrite: { key: string; first: boolean; before: string | undefined } | undefined;
+	/** Files the call writes and then runs, with the text pi-guru read for them. */
+	readonly made = new Map<string, string>();
 	/** Text of the commands so far that might change a file they name. */
 	private readonly mentions: string[] = [];
 	/** How much code had been read when the current program started. */
@@ -254,6 +266,7 @@ export class Engine implements ReaderHost {
 
 	command(cmd: ShellCommand, state: State): void {
 		if (this.budget.spent()) return;
+		this.noteText(cmd, state);
 		for (const argv of waysOf(cmd))
 			this.handle({ argv, env: environmentOf(cmd.env), state: viewOf(state, cmd.stdin) });
 	}
@@ -335,10 +348,6 @@ export class Engine implements ReaderHost {
 		}
 		if (name === "source" || name === ".") {
 			this.sourceFile(cmd, out);
-			return;
-		}
-		if (onWindows() && /\.(?:bat|cmd)$/i.test(typed) && typed.includes("/") && !this.isInstalled(typed)) {
-			out.unknown("a Windows batch file is not read");
 			return;
 		}
 		const runs = codeRunBy(name, argv.slice(1));
@@ -544,7 +553,32 @@ export class Engine implements ReaderHost {
 	private noteWritten(path: string, state: View): void {
 		if (state.place !== "here") return;
 		const abs = this.absolute(arg(path), state);
-		if (abs) this.written.add(abs.toLowerCase());
+		if (!abs) return;
+		const key = abs.toLowerCase();
+		this.lastWrite = { key, first: !this.isWritten(abs), before: this.texts.get(key) };
+		this.written.add(key);
+		for (const k of this.texts.keys()) if (k === key || k.startsWith(`${key}/`)) this.texts.delete(k);
+	}
+
+	/** Remember the text of `cat > file <<EOF`, which has just been noted as written. */
+	private noteText(cmd: ShellCommand, state: State): void {
+		const given = state.at.place === "here" ? writtenText(cmd) : undefined;
+		const last = this.lastWrite;
+		if (!given || !last) return;
+		const abs = this.absolute(arg(given.path), viewOf(state, undefined));
+		// Written twice with different text, only one of which may have happened: neither is sure.
+		if (abs?.toLowerCase() === last.key && (last.first || last.before === given.text))
+			this.texts.set(last.key, given.text);
+	}
+
+	/** The file as this call writes it. */
+	private asWritten(abs: string): ResolvedTarget | undefined {
+		const source = this.texts.get(abs.toLowerCase());
+		if (source === undefined || source.length > (this.options.maxFileBytes ?? MAX_FILE_BYTES))
+			return undefined;
+		this.opened.add(abs);
+		this.made.set(abs, source);
+		return { origin: abs, path: abs, source };
 	}
 
 	// ── reports ─────────────────────────────────────────────────────────────────────────────────
@@ -672,7 +706,7 @@ export class Engine implements ReaderHost {
 		const file = this.open(path, state, out);
 		if (!file) {
 			// A virtualenv's own activate script only sets up the shell.
-			if (/(?:^|\/)bin\/activate$/.test(path.text)) this.forgive(path, state);
+			if (/(?:^|\/)(?:bin|scripts)\/activate$/i.test(path.text)) this.forgive(path, state);
 			return;
 		}
 		if (!this.enter(file, state, argv.slice(2))) return;
@@ -783,13 +817,18 @@ export class Engine implements ReaderHost {
 				}
 				if (!run.optional) this.ranCode = true;
 				for (const p of run.roots ?? []) this.addImportRoot(p.text, state);
-				const file = this.open(run.path, state, out, run.optional ? "optional" : run.lang);
+				const files: ResolvedTarget[] = [];
+				const file = this.open(run.path, state, out, run.optional ? "optional" : run.lang, (old) =>
+					files.push(old),
+				);
 				if (!file) return;
 				this.ranCode = true;
-				const outer = this.programStart;
-				this.programStart = this.targets.length;
-				this.runCode(direct ? languageOfFile(file.origin, file.source) : run.lang, file, cmd, run.args);
-				this.programStart = outer;
+				for (const f of [file, ...files]) {
+					const outer = this.programStart;
+					this.programStart = this.targets.length;
+					this.runCode(direct ? languageOfFile(file.origin, f.source) : run.lang, f, cmd, run.args);
+					this.programStart = outer;
+				}
 				for (const a of run.args) out.urls(a.text);
 				return;
 			}
@@ -1248,16 +1287,30 @@ export class Engine implements ReaderHost {
 			line: 1,
 		};
 		inner.importRoot ??= target.path?.replace(/\/[^/]*$/, "") ?? state.cwd;
-		if (lang === "shell") {
+		let shellSource = lang === "shell" ? target.source : undefined;
+		if (lang === "powershell" || lang === "batch") {
+			shellSource =
+				lang === "batch"
+					? fromBatch(target.source, { args: args.map((a) => a.text) })
+					: fromPowerShell(target.source);
+			if (shellSource === undefined) {
+				const out = this.reportFor({ argv: [], env: cmd.env, state: inner });
+				const what = lang === "batch" ? "batch file" : "PowerShell script";
+				out.unknown(`this ${what} could not be followed`);
+				out.urls(target.source);
+				return;
+			}
+		}
+		if (shellSource !== undefined) {
 			const shell = this.reader.child(this.stateOf(inner, cmd.env));
 			shell.at = {
 				...shell.at,
 				line: 1,
-				lineOf: lineCounter(target.source),
+				lineOf: lang === "shell" ? lineCounter(target.source) : undefined,
 				script: target.path ?? shell.at.script,
 			};
 			shell.positional = args.map(toValues);
-			this.reader.source(target.source, shell, inner.depth);
+			this.reader.source(shellSource, shell, inner.depth);
 			return;
 		}
 		const at = (line: number): Cmd => ({
@@ -1308,7 +1361,8 @@ export class Engine implements ReaderHost {
 
 	private addImportRoot(path: string, state: View): boolean {
 		const abs = path === "" ? undefined : this.absolute(arg(path), state);
-		if (abs) this.importRoots.add(abs);
+		if (abs && LIBRARIES.test(abs) && !this.isWritten(abs)) this.noteNotRead(`the packages in ${abs}`, state);
+		else if (abs) this.importRoots.add(abs);
 		return abs !== undefined;
 	}
 
@@ -1559,9 +1613,12 @@ export class Engine implements ReaderHost {
 	/** `/x/miniconda3/bin/python3`: a tool by its name, in a `bin` folder outside this project. */
 	private isKnownTool(typed: string, name: string, state: View): boolean {
 		const root = this.probe?.cwd ?? state.cwd;
+		// A Windows program is a file no one here could read; a tool by its name is known by that.
+		const exe = onWindows() && /\.exe$/i.test(typed);
+		if (exe) typed = fromDisk(typed);
 		return (
 			typed.startsWith("/") &&
-			/\/bin\/[^/]+$/.test(typed) &&
+			(exe || /\/bin\/[^/]+$/.test(typed)) &&
 			(root === undefined || !typed.startsWith(`${root}/`)) &&
 			(codeRunBy(name, []) !== undefined || LOCAL.has(name)) &&
 			!this.isWritten(joinPath("/", typed))
@@ -1613,6 +1670,8 @@ export class Engine implements ReaderHost {
 		state: View,
 		out: Report,
 		mode?: Language | "optional",
+		/** Takes the copy on disk of a file the call writes, which is what runs if that write fails or is skipped. */
+		older?: (file: ResolvedTarget) => void,
 	): ResolvedTarget | undefined {
 		if (!this.probe) {
 			this.ranCode = true;
@@ -1638,17 +1697,27 @@ export class Engine implements ReaderHost {
 			);
 		if (mode === "python") candidates.push(`${abs}/__main__.py`);
 		const found = candidates.find((c) => this.exists(c)) ?? abs;
-		if (this.isWritten(found)) {
+		const made = this.asWritten(found);
+		const old = made && this.exists(found) ? this.load(found) : undefined;
+		const same = old === undefined || (typeof old !== "string" && old.source === made?.source);
+		if (this.isWritten(found) && !(made && (same || (older && typeof old !== "string")))) {
+			this.made.delete(found);
 			this.unread(found, "the same command changes it before running it", state.line);
 			return undefined;
 		}
 		if (this.mayHaveChanged(found, state.importing === true)) {
+			this.made.delete(found);
 			this.unread(found, "an earlier part of the command may change it", state.line);
 			return undefined;
 		}
 		if (this.changedBy) {
+			this.made.delete(found);
 			this.unread(found, `${this.changedBy} may change it before it runs`, state.line);
 			return undefined;
+		}
+		if (made) {
+			if (!same && typeof old === "object") older?.({ ...old, origin: `${found} (as it was)` });
+			return made;
 		}
 		const file = this.load(found);
 		if (typeof file !== "string") return file;

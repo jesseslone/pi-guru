@@ -20,7 +20,7 @@ const BUILT_IN_READ_TOOLS = new Set(["read", "grep", "find", "ls"]);
  * says. Without this guard a `readOnlyTools` of `["bash","write","edit"]` would classify every
  * change call as a read and silently disable the gate.
  */
-const NEVER_READ_ONLY = new Set(["bash", "write", "edit"]);
+const NEVER_READ_ONLY = new Set(["bash", "powershell", "write", "edit"]);
 
 /**
  * Classify a tool call. `readOnlyTools` is the extra read-only list from config;

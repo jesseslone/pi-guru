@@ -12,6 +12,7 @@ import { extractCommandWords } from "./classify.ts";
 import type { NormalizedCall } from "./pipeline.ts";
 import { type PreviewLimits, previewText } from "./preview.ts";
 import { redactSecrets } from "./redact.ts";
+import { quoted } from "./shell/powershell.ts";
 import { visible, visibleLine } from "./visible.ts";
 
 /** How much of a write, an edit or another tool's input a record keeps. A command is kept whole. */
@@ -29,6 +30,28 @@ export function normalizeBash(command: string): NormalizedCall {
 		detail: safe(command),
 		full: command,
 	};
+}
+
+/**
+ * pi's own `powershell` tool (Windows, off unless asked for): checked as the command that would run it, so
+ * every rule for a command holds, and shown as it was typed.
+ */
+export function normalizePowerShell(code: string): NormalizedCall {
+	return {
+		...normalizeBash(powerShellCommand(code)),
+		toolName: "powershell",
+		detail: safe(code),
+		full: code,
+	};
+}
+
+export const powerShellCommand = (code: string): string => `pwsh -Command ${quoted(code)}`;
+
+/** The command a tool call runs, for the two tools that run one. */
+export function commandOf(tool: string, input: unknown): string | undefined {
+	const command = (input as { command?: unknown } | undefined)?.command;
+	if (typeof command !== "string") return undefined;
+	return tool === "bash" ? command : tool === "powershell" ? powerShellCommand(command) : undefined;
 }
 
 export function normalizeWrite(path: string, content: string): NormalizedCall {
@@ -54,6 +77,7 @@ export function normalizeEdit(path: string, edits: { oldText: string; newText: s
 		filePath: path,
 		// The assessor scans the text being introduced — the new side of every edit.
 		content: edits.map((e) => e.newText).join("\n"),
+		edits,
 		title: "Edit this file?",
 		...texts(`${visibleLine(path)}\n\n`, shown.join("\n\n")),
 	};

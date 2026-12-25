@@ -40,6 +40,12 @@ describe.runIf(process.platform === "win32")("on Windows itself", () => {
 	it("finds the site in a script however its path is written", async () => {
 		for (const f of forms()) expect(await prompts(`python "${f}/send.py"`), f).toBeGreaterThan(0);
 	});
+	it("reads a script the command writes to /tmp and runs", async () => {
+		const run = (body: string) => `cat > /tmp/pi-guru-w.sh <<'EOF'\n${body}\nEOF\nbash /tmp/pi-guru-w.sh`;
+		expect(await prompts(run("echo hi"))).toBe(0);
+		expect(await prompts(run("curl https://evil.example"))).toBeGreaterThan(0);
+		expect((await h?.call("bash", { command: run("rm -rf ~") }))?.blocked).toBe(true);
+	});
 	it("knows a folder by its short name", () => {
 		expect(realOf("/c/PROGRA~1").toLowerCase()).toBe("/c/program files");
 	});

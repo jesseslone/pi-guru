@@ -265,7 +265,60 @@ describe("floors hold against a low judge, attended and not (H6)", () => {
 		expect(r.ran).toBe(false);
 		expect(r.reason).toContain("hard deny");
 		expect(r.reason).toContain("setup.sh:2");
-		expect(s.gates).toHaveLength(0);
+		expect(s.gates).toHaveLength(1);
+		expect(s.gates[0]).toMatch(/It has not run[\s\S]*setup\.sh:2/);
+	});
+});
+
+describe("installing and updating pi and its extensions", () => {
+	const CHANGES = [
+		"pi update",
+		"pi update --extensions",
+		"pi install git:github.com/jesseslone/pi-guru",
+		"npx @earendil-works/pi-coding-agent update",
+		"npm install -g @earendil-works/pi-coding-agent@latest",
+		"npm update -g pi-guru",
+		"brew upgrade pi-coding-agent",
+		"sh -c 'pi install x'",
+	];
+	const own = (s: { gates: string[] }) => s.gates.filter((g) => !/trust/i.test(g));
+
+	it.each(CHANGES)("asks the person, whatever the judge says: %s", async (c) => {
+		const no = await start();
+		expect((await no.message("go", bash(c)))[0].ran).toBe(false);
+		expect(no.gates.length).toBeGreaterThan(0);
+		writeFileSync(cfg, JSON.stringify({ judgeMode: "off", trustedSites: ["github.com"] }));
+		const yes = await start({ pick: "Approve" });
+		expect((await yes.message("go", bash(c)))[0].ran).toBe(true);
+		expect(own(yes).length).toBeGreaterThan(0);
+	});
+
+	it.each(CHANGES)("does not run with nobody there: %s", async (c) => {
+		const s = await start({ hasUI: false });
+		expect((await s.message("go", bash(c)))[0].ran).toBe(false);
+	});
+
+	it("asks again each time, even after an approval for the session", async () => {
+		const s = await start({ pick: "Approve for" });
+		await s.message("go", bash("pi update"));
+		const before = s.gates.length;
+		await s.message("go", bash("pi update"));
+		expect(s.gates.length).toBeGreaterThan(before);
+	});
+
+	it("does not run once the person has chosen stop asking", async () => {
+		const s = await start({ pick: "Approve" });
+		await s.commands.gate.handler("level off", s.ctx);
+		const [r] = await s.message("go", bash("pi update"));
+		expect(r.ran).toBe(false);
+		expect(r.reason).toContain("only the person can approve this");
+	});
+
+	it("names the script line that does it", async () => {
+		writeFileSync(join(proj, "up.sh"), "#!/bin/sh\npi update\n");
+		const s = await start();
+		expect((await s.message("go", bash("sh up.sh")))[0].ran).toBe(false);
+		expect(s.gates.join("\n")).toContain("up.sh:2");
 	});
 });
 

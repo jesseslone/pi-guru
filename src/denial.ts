@@ -6,6 +6,9 @@
 
 export const BLOCKED_HEADLINE = "BLOCKED by pi-guru — not executed.";
 
+/** What the agent is told when the person denies without saying why. */
+export const DEFAULT_DENY_REASON = "pi-guru: denied at the gate";
+
 /** What the agent should do next: ask the person present, or stop (no one is present). */
 export type BlockedNext = "ask" | "stop";
 

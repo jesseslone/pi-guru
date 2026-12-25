@@ -1,6 +1,6 @@
 {
   "name": "pi-guru",
-  "version": "0.3.1",
+  "version": "0.3.2-beta.3",
   "description": "pi-coding-agent extension for learning what your agent does and trusting it as you go: gate on change calls, Explain at four levels, per-turn narration, and an AI judge",
   "type": "module",
   "license": "MIT",
