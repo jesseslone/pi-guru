@@ -40,6 +40,8 @@ import { Box, Markdown, Text } from "@earendil-works/pi-tui";
 import { SessionAllows } from "../src/allows.ts";
 import { type AssessResult, assess, floorDecision, renderFactsBlock } from "../src/assess/index.ts";
 import { launchedWith, readAssignment } from "../src/assignment.ts";
+import { fedJobs, jobToWaitFor } from "../src/background/files.ts";
+import { Background } from "../src/background/tools.ts";
 import { runBlocklistCheck } from "../src/blocklist/check.ts";
 import { confirmOverride, logOverride } from "../src/blocklist/override.ts";
 import { BlocklistRuntime } from "../src/blocklist/runtime.ts";
@@ -166,6 +168,7 @@ import { extractDestinations } from "../src/sites/extract.ts";
 import { type Destination, normalizeHost } from "../src/sites/normalize.ts";
 import { runSiteCheckWithRescan } from "../src/sites/rescan.ts";
 import { collectSeedEntries, defaultSeedProbe, describeSeeds, type SeedEntry } from "../src/sites/seed.ts";
+import { runSiteCheck, type SiteCheckDeps } from "../src/sites/site-stage.ts";
 import { presentSiteGate } from "../src/sites/site-ui.ts";
 import { SiteTrust } from "../src/sites/trust.ts";
 import {
@@ -270,6 +273,7 @@ export default function (pi: ExtensionAPI) {
 	const taint: Taint = { tainted: false };
 	// Calls and results already taken in, so going to another branch takes in only what is new there.
 	let observed = new Set<string>();
+	const background = new Background(pi);
 	const sessionReads = (config: PiGuruConfig, toolName: string): SessionReads => ({
 		state: browserState,
 		reads: readIndex,
@@ -390,6 +394,7 @@ export default function (pi: ExtensionAPI) {
 	// message cannot say who wrote it. With no person present, record
 	// which part of it is the assignment.
 	pi.on("input", (event, ctx) => {
+		if (event.source !== "extension") background.personWrote();
 		if (sandbox.active) return;
 		if (ctx.hasUI) {
 			const record = typedRecord(event.text, event.source);
@@ -415,11 +420,18 @@ export default function (pi: ExtensionAPI) {
 			observeMessages(branchOf(ctx), sessionReads(config, event.toolName));
 			observed.add(seenKey(event.toolCallId, event.input));
 			noteWritten(given, event.toolName, event.input);
-			if (classifyTool(event.toolName, config.readOnlyTools) === "read") {
+			if (
+				(classifyTool(event.toolName, config.readOnlyTools) === "read" && !background.owns(event.toolName)) ||
+				background.startsNothing(event.toolName)
+			) {
 				return undefined; // read call — never gated
 			}
 
-			const call = withScriptFile(normalize(event), fileReader(ctx.cwd), config.browser);
+			const call = withScriptFile(
+				normalize(event, background.owns(event.toolName)),
+				fileReader(ctx.cwd),
+				config.browser,
+			);
 			call.filePaths = pathsToCheck(browserFiles(event.toolName, call.input, config.browser), ctx.cwd);
 			// Keep the blocklist fresh without ever waiting on it.
 			void blocklist.maybeRefresh(config.blocklist, warnBlocklist(ctx));
@@ -485,6 +497,9 @@ export default function (pi: ExtensionAPI) {
 					},
 				});
 
+			// What a command that is still running would do with the file this call writes: nothing looks at it again.
+			const fed = fedJobs(call, background.running(), rules, protect, scanProbe(ctx.cwd));
+
 			// Sandbox declared — stand aside from the gate and judge. The gate/handoff
 			// callbacks are never reached in this branch; they throw to make that invariant loud.
 			if (sandbox.active) {
@@ -496,6 +511,7 @@ export default function (pi: ExtensionAPI) {
 					protect,
 					hasUI: ctx.hasUI,
 					sandbox,
+					denials: fed.denials,
 					reading: call.command ? readCall(call.command, protect, scanProbe(ctx.cwd)).reading : undefined,
 					blocklist: blocklistStage,
 					gate: () => {
@@ -543,6 +559,9 @@ export default function (pi: ExtensionAPI) {
 				: undefined;
 			const assessment = assess(call, protect, picture);
 			assessment.facts.push(...scriptFacts(files, protect));
+			assessment.facts.push(...fed.facts);
+			for (const { scan } of fed.reaches) for (const h of scan.hosts) extraHosts.push(h.host);
+			const waitsFor = run ? jobToWaitFor(run, background.running(), protect, readRun) : undefined;
 			// The static script scan: resolve and scan the code a bash call will run, once, so
 			// the site stage and the judge summary share it. Non-bash calls run no script.
 			const scriptScan: ScriptScan | undefined = call.kind === "bash" ? picture?.scan : undefined;
@@ -568,40 +587,41 @@ export default function (pi: ExtensionAPI) {
 				const trust = ensureSiteTrust(ctx, config);
 				// TOCTOU: if a scanned file changed between the scan and this approval, the scan
 				// is stale — rescan the current bytes and decide again on the fresh scan.
-				return runSiteCheckWithRescan(
-					c,
-					{
-						trust,
-						gate: (req) => presentSiteGate(ctx, req),
-						hasUI: ctx.hasUI,
-						home: protect.home,
-						cwd: protect.cwd,
-						persistTrust: (p) => addSiteToConfig(globalConfigPath, "trustedSites", p),
-						persistDeny: (p) => addSiteToConfig(globalConfigPath, "deniedSites", p),
-						tainted: () => taint.tainted,
-						destinations: (c) => {
-							const code = (c.input as { code?: unknown } | undefined)?.code;
-							return c.toolName === "codemode" && typeof code === "string"
-								? codemodeDestinations(code, config.readOnlyTools)
-								: undefined;
-						},
-						note: (outcome, detail) =>
-							appendEntry("decision", {
-								toolName: c.toolName,
-								detail: detail || c.detail,
-								outcome: `site: ${outcome}`,
-								timestamp: Date.now(),
-							}),
+				const deps: Omit<SiteCheckDeps, "scan"> = {
+					trust,
+					gate: (req) => presentSiteGate(ctx, req),
+					hasUI: ctx.hasUI,
+					home: protect.home,
+					cwd: protect.cwd,
+					persistTrust: (p) => addSiteToConfig(globalConfigPath, "trustedSites", p),
+					persistDeny: (p) => addSiteToConfig(globalConfigPath, "deniedSites", p),
+					tainted: () => taint.tainted,
+					destinations: (c) => {
+						const code = (c.input as { code?: unknown } | undefined)?.code;
+						return c.toolName === "codemode" && typeof code === "string"
+							? codemodeDestinations(code, config.readOnlyTools)
+							: undefined;
 					},
-					scriptScan,
-					scanProbeForCall,
-					() =>
+					note: (outcome, detail) =>
 						appendEntry("decision", {
 							toolName: c.toolName,
-							detail: c.detail,
-							outcome: "site: rescanned (file changed after scan)",
+							detail: detail || c.detail,
+							outcome: `site: ${outcome}`,
 							timestamp: Date.now(),
 						}),
+				};
+				// A running command that would connect somewhere new with what this call writes.
+				for (const { command, scan } of fed.reaches) {
+					const result = await runSiteCheck(normalizeBash(command), { ...deps, scan: () => scan });
+					if (result.kind === "block") return result;
+				}
+				return runSiteCheckWithRescan(c, deps, scriptScan, scanProbeForCall, () =>
+					appendEntry("decision", {
+						toolName: c.toolName,
+						detail: c.detail,
+						outcome: "site: rescanned (file changed after scan)",
+						timestamp: Date.now(),
+					}),
 				);
 			};
 
@@ -645,6 +665,8 @@ export default function (pi: ExtensionAPI) {
 							: undefined,
 					reading: picture?.reading,
 					sameMessage,
+					denials: fed.denials,
+					waitsFor,
 					flooredHigh: floorDecision(assessment.facts)?.floor === "high",
 					needsPerson: assessment.facts.find((f) => f.id === "changes-pi-guru")?.text,
 					changesPi: assessment.facts.find(
@@ -712,8 +734,9 @@ export default function (pi: ExtensionAPI) {
 					// back through the judge.
 					runsFiles: fileHashes(files),
 					skipSessionAllow:
-						taint.tainted &&
-						(scriptScan ? reachesNetwork(scriptScan) : extractDestinations(call).hosts.length > 0),
+						fed.decideAgain ||
+						(taint.tainted &&
+							(scriptScan ? reachesNetwork(scriptScan) : extractDestinations(call).hosts.length > 0)),
 					siteStage,
 					checkedInside,
 					judge: buildJudgeStage(
@@ -805,6 +828,35 @@ export default function (pi: ExtensionAPI) {
 			config.browser,
 			observed,
 		);
+	pi.on("turn_start", () => background.taken());
+	// Not in the types of older versions of pi, which never fire it.
+	(pi.on as (event: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void>) => void)(
+		"agent_before_settle",
+		(_event, ctx) => background.beforeExit(ctx),
+	);
+	(pi.on as (event: string, handler: (event: { aborted?: boolean }, ctx: ExtensionContext) => void) => void)(
+		"agent_settled",
+		(event, ctx) => background.settled(event.aborted === true, ctx),
+	);
+	pi.on("context", (event) => ({ messages: background.once(event.messages) }));
+	pi.on("session_shutdown", () => background.close());
+	pi.registerCommand("jobs", {
+		description: "Background commands and wake-ups: see them, or stop one (/jobs stop <id>|all)",
+		handler: (args, ctx) => background.command(args, ctx),
+	});
+	// Fired once every extension's session_start is done, so a bash another one put in place is seen.
+	pi.on("resources_discover", (_event, ctx) => {
+		try {
+			const project = join(ctx.cwd, CONFIG_DIR_NAME, "pi-guru.json");
+			background.start(
+				ctx,
+				loadEffectiveConfig(globalConfigPath, project, ctx.isProjectTrusted()).backgroundTools,
+			);
+		} catch (err) {
+			tellOnce(ctx)(`pi-guru: the background tools are off: ${(err as Error).message}`);
+		}
+		return undefined;
+	});
 	pi.on("session_start", async (_event, ctx) => {
 		browserState = new BrowserState();
 		readIndex = new ReadIndex();
@@ -1547,9 +1599,14 @@ function buildLayoutContext(ctx: ExtensionContext, layout: JudgeLayout, sessionN
 }
 
 /** Map a change-call event into a NormalizedCall. */
-function normalize(event: ToolCallEvent): NormalizedCall {
+function normalize(event: ToolCallEvent, ownMonitor: boolean): NormalizedCall {
 	if (isToolCallEventType("bash", event)) {
-		return normalizeBash(event.input.command);
+		const { command, is_background } = event.input as { command: string; is_background?: unknown };
+		return normalizeBash(command, is_background === true ? "background" : undefined);
+	}
+	if (event.toolName === "monitor" && ownMonitor) {
+		const { command } = event.input as { command?: unknown };
+		if (typeof command === "string") return normalizeBash(command, "watch");
 	}
 	if (isToolCallEventType("write", event)) {
 		return normalizeWrite(event.input.path, event.input.content);

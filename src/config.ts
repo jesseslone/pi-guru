@@ -88,6 +88,8 @@ export interface PiGuruConfig {
 	blocklist: BlocklistConfig;
 	/** Browser-tool recognition and search engines. Global-only. */
 	browser: BrowserConfig;
+	/** Give the agent background commands, monitors and wake-ups. A project may only turn them off. */
+	backgroundTools: boolean;
 }
 
 export interface BlocklistConfig {
@@ -176,6 +178,7 @@ interface RawConfig {
 	unattendedRiskyLimit?: unknown;
 	blocklist?: unknown;
 	browser?: unknown;
+	backgroundTools?: unknown;
 }
 
 /**
@@ -245,6 +248,7 @@ export function parseConfig(raw: unknown): PiGuruConfig {
 			: DEFAULT_UNATTENDED_RISKY_LIMIT,
 		blocklist: parseBlocklist(r.blocklist),
 		browser: parseBrowser(r.browser),
+		backgroundTools: r.backgroundTools !== false,
 	};
 }
 
@@ -315,6 +319,7 @@ export function parseProjectConfig(
 	// A project may add always-deny sites (tighten-only, like hardDeny). It may NOT add trusted
 	// sites — that would loosen egress policy from a merely-opened repo.
 	if (r.deniedSites !== undefined) out.deniedSites = siteList(r.deniedSites, "deniedSites", onProblem);
+	if (r.backgroundTools === false) out.backgroundTools = false;
 	return out;
 }
 
@@ -364,6 +369,7 @@ export function mergeConfigs(global: PiGuruConfig, project: Partial<PiGuruConfig
 		// The blocklist and browser settings are global-only.
 		blocklist: global.blocklist,
 		browser: global.browser,
+		backgroundTools: global.backgroundTools && project.backgroundTools !== false,
 	};
 }
 

@@ -32,6 +32,7 @@ describe("parseConfig", () => {
 			deniedSites: [],
 			reconsiderLevel: "high",
 			unattendedRiskyLimit: 3,
+			backgroundTools: true,
 			blocklist: defaultBlocklistConfig(),
 			browser: defaultBrowserConfig(),
 		});
@@ -48,6 +49,7 @@ describe("parseConfig", () => {
 			deniedSites: [],
 			reconsiderLevel: "high",
 			unattendedRiskyLimit: 3,
+			backgroundTools: true,
 			blocklist: defaultBlocklistConfig(),
 			browser: defaultBrowserConfig(),
 		});
@@ -67,6 +69,7 @@ describe("parseConfig", () => {
 			deniedSites: [],
 			reconsiderLevel: "high",
 			unattendedRiskyLimit: 3,
+			backgroundTools: true,
 			blocklist: defaultBlocklistConfig(),
 			browser: defaultBrowserConfig(),
 		});
@@ -106,6 +109,7 @@ describe("mergeConfigs — tighten only", () => {
 		deniedSites: [],
 		reconsiderLevel: "high",
 		unattendedRiskyLimit: 3,
+		backgroundTools: true,
 		blocklist: defaultBlocklistConfig(),
 		browser: defaultBrowserConfig(),
 		...over,
@@ -276,6 +280,7 @@ describe("loadConfigFile / loadEffectiveConfig", () => {
 			deniedSites: [],
 			reconsiderLevel: "high",
 			unattendedRiskyLimit: 3,
+			backgroundTools: true,
 			blocklist: defaultBlocklistConfig(),
 			browser: defaultBrowserConfig(),
 		});
@@ -467,5 +472,16 @@ describe("unattendedRiskyLimit", () => {
 		expect(mergeConfigs(global, parseProjectConfig({ unattendedRiskyLimit: 40 })).unattendedRiskyLimit).toBe(
 			2,
 		);
+	});
+});
+
+describe("backgroundTools", () => {
+	it("is on unless switched off, and a project may only switch it off", () => {
+		expect(parseConfig({}).backgroundTools).toBe(true);
+		expect(parseConfig({ backgroundTools: false }).backgroundTools).toBe(false);
+		const on = parseConfig({});
+		const off = parseConfig({ backgroundTools: false });
+		expect(mergeConfigs(on, parseProjectConfig({ backgroundTools: false })).backgroundTools).toBe(false);
+		expect(mergeConfigs(off, parseProjectConfig({ backgroundTools: true })).backgroundTools).toBe(false);
 	});
 });

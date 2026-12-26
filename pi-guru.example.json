@@ -11,6 +11,7 @@
   "deniedSites": [],
   "reconsiderLevel": "high",
   "unattendedRiskyLimit": 3,
+  "backgroundTools": true,
   "blocklist": {
     "enabled": true,
     "feeds": [

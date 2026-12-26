@@ -100,3 +100,24 @@ A listed domain also covers the names below it (`a.bad.example` matches `bad.exa
 Lookups are local. pi-guru never sends a host or URL it is checking to anyone; the only network use is downloading the lists. They are cached in `pi-guru-blocklist/` next to the configuration file and refreshed when older than a day, in the background, with a conditional request so an unchanged list is not downloaded again. With no network, the last copy is used; a failed refresh shows one warning, is tried again after a growing pause, and never blocks anything. A download that is empty, is not a list (a sign-in page, for example) or has less than half the sites of the last copy counts as failed; `/blocklist refresh smaller` accepts a list that really did shrink. On the first run there is no copy yet, so nothing is checked against the lists until the first download finishes. URLhaus stays off until you set its key.
 
 If a site is listed by mistake, `/blocklist allow <host>` lets it through after you type the host name to confirm. The override is saved in your configuration and every addition and use is written to `pi-guru-blocklist/overrides.log`. `/blocklist` shows each list, its size and when it was fetched; `/blocklist refresh` fetches now.
+
+## Background work
+
+The tools have the names and parameters Qwen Code uses.
+
+| Tool | What it does |
+|---|---|
+| `bash` with `is_background: true` | Starts the command and returns at once. The agent gets the exit code and last output when it ends. A `timeout` stops it. |
+| `monitor` | Starts a command and sends the agent its new lines, gathered into one message at a time and cut to the last 40. Stops after 1,000 lines (`max_events`) 5 minutes of silence (`idle_timeout_ms`), or 24 hours after you last wrote. |
+| `loop_wakeup` | Sends the agent its own note after 60 to 3,600 seconds, once. |
+| `task_stop` | Stops a background command or cancels a wake-up. |
+
+A command given to `bash` or `monitor` gets every check a `bash` command gets, and the gate says that it would run in the background. `loop_wakeup` and `task_stop` run nothing, so they pass without a question; what the agent does after waking is checked as usual. A command is checked once, when it starts. If a later write or edit changes a script a running command may use again, that command is read again with the new text: a hard deny stops the write, a site it would newly reach is asked about, and the judge is told. After a shell command that changes such a script the new text can't be known, so the judge is told that it changed. A call that runs a script a background command may be about to change is sent back until that command has ended.
+
+The judge sees a wake-up as a note the assistant wrote to itself, and what a background command prints as tool output. Neither counts as your words. When you stop something with `/jobs`, the judge is told that you did.
+
+At most 10 commands run and 10 wake-ups wait at a time. All output is kept in a file in your temporary folder, up to 50 MB for each command.
+
+In a run with no one there (`pi -p`, JSON mode) pi exits when the agent is done, so there is no `monitor` or `loop_wakeup`. pi waits up to 30 minutes for background commands to finish first, and tells the agent what is still running so it can stop a server.
+
+If another extension has replaced pi's `bash`, such as one that runs commands in a sandbox, pi-guru leaves it alone and offers only `loop_wakeup` and `task_stop`. The same goes for a session started without `bash`. The tools need a version of pi that lets extensions read its settings; older ones run without them.

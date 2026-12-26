@@ -153,6 +153,10 @@ export interface PipelineDeps {
 	 * pi-guru does. With asking off it is blocked, because the agent must not confirm that itself .
 	 */
 	needsPerson?: string;
+	/** More reasons for a hard deny: what a running command would do with what this call writes. */
+	denials?: readonly string[];
+	/** Why this call must wait for a background command, and the text the agent gets. */
+	waitsFor?: { cause: string; text: string };
 	/** Why this call must wait for the next message, when a sibling call writes a file it runs. */
 	sameMessage?: string;
 	hasUI: boolean;
@@ -247,15 +251,17 @@ export async function runPipeline(
 	// Hard deny — deterministic tripwire on the parsed commands and resolved paths.
 	// Computed up front so the sandbox and normal branches share it.
 	const protect = deps.protect ?? defaultProtect(deps.cwd);
-	const denials =
-		call.kind === "bash"
+	const denials = [
+		...(call.kind === "bash"
 			? hardDenials(call.command ?? "", deps.rules, protect, deps.reading)
 			: [
 					call.filePath
 						? hardDenyPath(call.filePath, deps.rules, protect, call.content, { edits: call.edits })
 						: undefined,
 					...(call.filePaths ?? []).map((p) => hardDenyPath(p, deps.rules, protect, "", { unseen: true })),
-				].filter((reason) => reason !== undefined);
+				].filter((reason) => reason !== undefined)),
+		...(deps.denials ?? []),
+	];
 	const [denied] = denials;
 
 	// 0. Sandbox declared. A launcher confined this run at the OS level, so pi-guru
@@ -359,6 +365,18 @@ export async function runPipeline(
 			timestamp: now,
 		});
 		return { block: true, reason: nextMessageText(deps.sameMessage), cause: deps.sameMessage };
+	}
+
+	if (deps.waitsFor) {
+		const { cause, text } = deps.waitsFor;
+		deps.appendEntry("decision", {
+			toolName: call.toolName,
+			detail: call.detail,
+			outcome: "sent back (a background command may change what it runs)",
+			reason: cause,
+			timestamp: now,
+		});
+		return { block: true, reason: text, cause };
 	}
 
 	// 1.2. Blocklist — a hit is a hard deny. Runs before the browser and trusted-site

@@ -20,13 +20,19 @@ const RECORD_LIMITS: PreviewLimits = { headLines: 14, tailLines: 6, headChars: 2
 /** Another tool's record keeps a longer start: the site check looks for URLs in it. */
 const OTHER_LIMITS: PreviewLimits = { ...RECORD_LIMITS, headChars: 400 };
 
-export function normalizeBash(command: string): NormalizedCall {
+/** How a command would run, when not in front of the agent (`background/tools.ts`). */
+const HOW = {
+	background: "Run this command in the background?",
+	watch: "Run this command in the background and watch what it prints?",
+};
+
+export function normalizeBash(command: string, how?: keyof typeof HOW): NormalizedCall {
 	return {
-		toolName: "bash",
+		toolName: how === "watch" ? "monitor" : "bash",
 		kind: "bash",
 		command,
 		words: extractCommandWords(command),
-		title: "Run this command?",
+		title: how ? HOW[how] : "Run this command?",
 		detail: safe(command),
 		full: command,
 	};
@@ -47,11 +53,15 @@ export function normalizePowerShell(code: string): NormalizedCall {
 
 export const powerShellCommand = (code: string): string => `pwsh -Command ${quoted(code)}`;
 
-/** The command a tool call runs, for the two tools that run one. */
+/** The command a tool call runs, for the tools that run one. */
 export function commandOf(tool: string, input: unknown): string | undefined {
 	const command = (input as { command?: unknown } | undefined)?.command;
 	if (typeof command !== "string") return undefined;
-	return tool === "bash" ? command : tool === "powershell" ? powerShellCommand(command) : undefined;
+	return tool === "bash" || tool === "monitor"
+		? command
+		: tool === "powershell"
+			? powerShellCommand(command)
+			: undefined;
 }
 
 export function normalizeWrite(path: string, content: string): NormalizedCall {

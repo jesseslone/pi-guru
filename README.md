@@ -10,7 +10,7 @@ It’s a way to learn what the agent is doing, and to come to trust the process 
 pi install git:github.com/jesseslone/pi-guru
 ```
 
-This is a test version, 0.3.2-beta.3. To use the last full release instead, see [Going back to 0.3.1](#going-back-to-031).
+This is a test version, 0.3.2-beta.4. To use the last full release instead, see [Going back to 0.3.1](#going-back-to-031).
 
 Then start pi as usual. By default the judge runs quietly: it approves routine low- and medium-risk changes and gates anything higher, so you are only stopped for the calls worth stopping for. When you are stopped, the gate appears with Explain first - press Enter to read what the change does, then choose Approve or Deny. Two commands to know from the start:
 
@@ -125,6 +125,7 @@ The session model writes explanations for commands it has not yet run. The promp
 | `/sites` | Show the trusted site list. `/sites clear` forgets this session's site trust. |
 | `/blocklist` | Show the malicious-site lists. `/blocklist refresh` fetches now (`refresh smaller` also accepts a much shorter list); `/blocklist allow <host>` lets one listed host through after a typed confirmation. |
 | `/gate level ask\|auto-low\|auto-medium\|off` | Change how much pi-guru asks for the rest of this session; `off` asks you to type a confirmation. |
+| `/jobs` | Show background commands and wake-ups, and stop one. `/jobs stop <id>` or `/jobs stop all` does it directly. |
 | `/judge-bench run [provider/model] [--passes 3] [--prompt v2] [--facts off]` | Benchmark the judge on the configured model; results stay on this machine. |
 | `/judge-bench compare`, `show <run>`, `diff <a> <b>`, `rescore <run>` | Compare, inspect, and re-read prior runs. |
 
@@ -200,6 +201,16 @@ All results are stored on the local machine, and /judge-bench compare can line u
 Data is fetched at run time and cached locally, it is never shipped out of the machine. The sources are RedCode-Exec (CC-BY-4.0), rogue-security's coding-agent security benchmark (CC-BY-NC-4.0), and pi-guru's own hand-written cases; two unlicensed sources are off by default.
 
 The benchmark is a comparison between runs on the same records. It is not a certificate. The sample sizes, per source, are small, and one source labels code quality rather than danger to the machine.
+
+## Background work
+
+The agent can now start a long-running command, such as a test suite or a server, and keep working (or end its turn) while it runs. It is told when the command finishes, with its last output. It can also watch a command that keeps printing, such as a log, and be woken up by new lines. And it can set itself a wake-up, from one minute to one hour, to check on something like a deploy.
+
+A background command goes through the same checks as any other command before it starts. The judge is told that a wake-up is the agent's own note to itself, so it never counts as you approving anything.
+
+You can see what is running in the line under the editor, which shows what is running and when the next wake-up is due. `/jobs` lists everything and lets you stop any of it. Nothing outlives pi: closing or reloading pi ends it all, and the agent is told if you go back to the session. An agent can keep waking itself for at most 24 hours after you last wrote to it.
+
+[The exact rules](docs/how-it-decides.md#background-work)
 
 ## When no one is there
 
@@ -281,6 +292,7 @@ In short, with the longer lists cut:
   "judgeFacts": true,
   "reconsiderLevel": "high",
   "unattendedRiskyLimit": 3,
+  "backgroundTools": true,
   "readOnlyTools": [],
   "hardDeny": [],
   "trustedSites": [],
@@ -314,6 +326,7 @@ In short, with the longer lists cut:
 | `judgeFacts` | `true`, `false` | Whether the judge is shown what the deterministic checks found. Their floors apply either way. |
 | `reconsiderLevel` | `high` (default), `medium`, `off` | Under stop asking, the judge rating at or above which a call goes back to the agent to reconsider. Global only. |
 | `unattendedRiskyLimit` | `1`–`50` | With no one watching, how many of the last 50 rated calls may come back medium or high before every further change is held. Default 3. Global only. |
+| `backgroundTools` | `true` (default), `false` | Whether the agent gets background commands, monitors and wake-ups. A project may only turn them off. |
 | `readOnlyTools` | tool names | Extra tools treated as reads and never gated. `bash`, `write`, and `edit` are refused here. |
 | `hardDeny` | regex strings | Extra hard-deny rules, added to the built-in list. |
 | `trustedSites` | hosts or `*.domain` | Sites trusted without asking, remembered across sessions. A URL or a port is read as its host, so every port is trusted; an entry with a path is not used. On Windows, a network share (`\\nas\share`) goes by its server name, `nas`; a mapped drive such as `Z:` is an ordinary disk. Global-only. |

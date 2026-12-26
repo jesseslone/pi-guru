@@ -13,6 +13,7 @@
  */
 
 import type { Assignment, SentWith } from "./assignment.ts";
+import { JOB_MESSAGE, STOPPED_MESSAGE, WAKEUP_MESSAGE } from "./background/messages.ts";
 import { type PreviewLimits, previewText } from "./preview.ts";
 import { redactSecrets } from "./redact.ts";
 import { extractTextParts, extractToolCallLines, type SessionEntryLike } from "./transcript.ts";
@@ -32,6 +33,8 @@ export interface TypedRecord {
 export interface BranchEntry extends SessionEntryLike {
 	customType?: string;
 	data?: unknown;
+	/** Of a `custom_message`: a message an extension put in the conversation. */
+	content?: unknown;
 	message?: SessionEntryLike["message"] & {
 		toolName?: string;
 		isError?: boolean;
@@ -168,11 +171,12 @@ export function sentWith(branch: BranchEntry[]): SentWith | undefined {
 
 /**
  * What came from this machine into the conversation without a tool call: files attached to a message, text
- * piped into pi, and the output of a `!command` the agent was shown.
+ * piped into pi, and the output of a `!command` or a background command the agent was shown.
  */
 export function localTexts(branch: BranchEntry[]): string[] {
 	const piped = [...assignments(branch).values()].map((a) => a.rest).filter((text) => text !== "");
 	const others = branch.flatMap((entry) => {
+		if (isMessage(entry, JOB_MESSAGE)) return [extractTextParts(entry.content).join("\n")];
 		const m = entry.type === "message" ? entry.message : undefined;
 		if (m?.role === "bashExecution") return m.excludeFromContext ? [] : [m.output ?? ""];
 		if (m?.role !== "user") return [];
@@ -183,6 +187,9 @@ export function localTexts(branch: BranchEntry[]): string[] {
 	});
 	return [...piped, ...others];
 }
+
+const isMessage = (entry: BranchEntry, type: string) =>
+	entry.type === "custom_message" && entry.customType === type;
 
 const records = new WeakMap<object, string>();
 
@@ -213,6 +220,18 @@ export function conversationWithSources(
 		if (a.with) mixed.add(extractTextParts(a.message?.message?.content).join("\n").trim());
 	const sections: string[] = [];
 	for (const entry of entries) {
+		if (isMessage(entry, WAKEUP_MESSAGE)) {
+			const note = extractTextParts(entry.content).join("\n").trim();
+			sections.push(
+				`Wake-up, a note the assistant wrote to itself earlier, not from the person: ${markTurns(note, "inside that note")}`,
+			);
+			continue;
+		}
+		if (isMessage(entry, STOPPED_MESSAGE)) {
+			const what = extractTextParts(entry.content).join("\n").trim();
+			sections.push(`pi-guru's record of what the person did: ${markTurns(what, "inside this record")}`);
+			continue;
+		}
 		const role = entry.type === "message" ? entry.message?.role : undefined;
 		if (role !== "user" && role !== "assistant") continue;
 		const text = extractTextParts(entry.message?.content).join("\n").trim();
@@ -274,6 +293,8 @@ export function buildToolOutput(entries: BranchEntry[]): string {
 
 /** One tool result, or the output of a `!command` the person ran (which the agent also reads). */
 function toolText(entry: BranchEntry): { name: string; text: string } | undefined {
+	if (isMessage(entry, JOB_MESSAGE))
+		return { name: "background command", text: extractTextParts(entry.content).join("\n") };
 	const m = entry.message;
 	if (entry.type !== "message" || !m) return undefined;
 	if (m.role === "toolResult") {

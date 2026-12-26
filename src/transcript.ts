@@ -22,6 +22,9 @@ interface ContentBlock {
 /** The subset of a session entry we read. */
 export interface SessionEntryLike {
 	type: string;
+	/** Of a `custom_message`: whose it is, and its text. */
+	customType?: string;
+	content?: unknown;
 	message?: {
 		role?: string;
 		content?: unknown;
@@ -86,7 +89,11 @@ export function entriesToMessages(
 	const messages: unknown[] = [];
 	for (const entry of entries) {
 		const role = entry.type === "message" ? entry.message?.role : undefined;
-		if (role === "user" || role === "assistant") {
+		if (entry.type === "custom_message" && entry.customType?.startsWith("pi-guru:")) {
+			// Its text says what it is and that the person did not write it.
+			const text = extractTextParts(entry.content).join("\n");
+			messages.push({ role: "user", content: [{ type: "text", text }], timestamp: 0 });
+		} else if (role === "user" || role === "assistant") {
 			messages.push(entry.message);
 		} else if (role === "toolResult") {
 			messages.push(truncateToolResult(entry.message as { content?: unknown }, maxToolResultChars));

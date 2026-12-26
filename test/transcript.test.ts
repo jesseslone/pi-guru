@@ -113,3 +113,11 @@ describe("buildPersonMessages (the design notes part 2)", () => {
 		expect(buildPersonMessages([])).toBe("");
 	});
 });
+
+it("the shared-prefix layout keeps pi-guru's own messages, as the agent saw them", () => {
+	const entry = { type: "custom_message", customType: "pi-guru:wakeup", content: "your note" };
+	expect(entriesToMessages([entry])).toEqual([
+		{ role: "user", content: [{ type: "text", text: "your note" }], timestamp: 0 },
+	]);
+	expect(entriesToMessages([{ ...entry, customType: "other" }])).toEqual([]);
+});

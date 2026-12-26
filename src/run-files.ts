@@ -126,9 +126,9 @@ interface Written {
 	content?: string;
 }
 
-function writtenBy(call: ToolCallBlock, ctx: ProtectContext): Written[] {
+function writtenBy(call: ToolCallBlock, ctx: ProtectContext, sure = false): Written[] {
 	const args = (call.arguments ?? {}) as Record<string, unknown>;
-	if (call.name === "bash" || call.name === "powershell") {
+	if (/^(?:bash|powershell|monitor)$/.test(call.name)) {
 		const command = commandOf(call.name, args);
 		if (command === undefined) return [];
 		return readCommand(command, ctx).commands.flatMap((c) => {
@@ -144,7 +144,7 @@ function writtenBy(call: ToolCallBlock, ctx: ProtectContext): Written[] {
 			];
 			return [
 				...known.map((t) => ({ path: fold(realPath(t.path)), tree: t.touch === "tree" })),
-				...maybe.map((path) => ({ path: fold(realPath(path)), tree: false })),
+				...(sure ? [] : maybe).map((path) => ({ path: fold(realPath(path)), tree: false })),
 			];
 		});
 	}
@@ -182,11 +182,15 @@ export function sameMessageBlock(
 	calls: ToolCallBlock[],
 	ctx: ProtectContext,
 	readFile: ReadFile,
+	o: {
+		who?: string /** Only files a call surely writes, not those an unknown tool may write. */;
+		sure?: boolean;
+	} = {},
 ): string | undefined {
 	const siblings = calls.filter((c) =>
 		callId !== undefined && c.id !== undefined ? c.id !== callId : commandOf(c.name, c.arguments) !== run,
 	);
-	const written = siblings.flatMap((c) => writtenBy(c, ctx));
+	const written = siblings.flatMap((c) => writtenBy(c, ctx, o.sure));
 	if (written.length === 0) return undefined;
 	// Read a new file as the sibling will write it, so what it imports or runs is followed too.
 	const pending = new Map(
@@ -198,7 +202,7 @@ export function sameMessageBlock(
 	};
 	const text = (path: string) => (relative(ctx.cwd, path).startsWith("..") ? path : relative(ctx.cwd, path));
 	const reason = (path: string) =>
-		`this command runs ${quoteValue(text(path))}, which another call in the same message changes, so pi-guru could not read what would run`;
+		`this command runs ${quoteValue(text(path))}, which ${o.who ?? "another call in the same message changes"}, so pi-guru could not read what would run`;
 	const picture = typeof run === "string" ? readCall(run, ctx, { cwd: ctx.cwd, readFile: read }) : undefined;
 	for (const { dir, pattern } of picture?.scan.loads ?? []) {
 		const root = fold(realPath(dir));
