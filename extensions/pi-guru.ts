@@ -40,7 +40,7 @@ import { Box, Markdown, Text } from "@earendil-works/pi-tui";
 import { SessionAllows } from "../src/allows.ts";
 import { type AssessResult, assess, floorDecision, renderFactsBlock } from "../src/assess/index.ts";
 import { launchedWith, readAssignment } from "../src/assignment.ts";
-import { fedJobs, jobToWaitFor } from "../src/background/files.ts";
+import { fedJobs, jobToWaitFor, maybeChanging } from "../src/background/files.ts";
 import { Background } from "../src/background/tools.ts";
 import { runBlocklistCheck } from "../src/blocklist/check.ts";
 import { confirmOverride, logOverride } from "../src/blocklist/override.ts";
@@ -562,6 +562,8 @@ export default function (pi: ExtensionAPI) {
 			assessment.facts.push(...fed.facts);
 			for (const { scan } of fed.reaches) for (const h of scan.hosts) extraHosts.push(h.host);
 			const waitsFor = run ? jobToWaitFor(run, background.running(), protect, readRun) : undefined;
+			if (run && !waitsFor)
+				assessment.facts.push(...maybeChanging(run, background.running(), protect, readRun));
 			// The static script scan: resolve and scan the code a bash call will run, once, so
 			// the site stage and the judge summary share it. Non-bash calls run no script.
 			const scriptScan: ScriptScan | undefined = call.kind === "bash" ? picture?.scan : undefined;
@@ -612,7 +614,10 @@ export default function (pi: ExtensionAPI) {
 				};
 				// A running command that would connect somewhere new with what this call writes.
 				for (const { command, scan } of fed.reaches) {
-					const result = await runSiteCheck(normalizeBash(command), { ...deps, scan: () => scan });
+					const result = await runSiteCheck(
+						{ ...normalizeBash(":"), detail: normalizeBash(command).detail },
+						{ ...deps, scan: () => scan },
+					);
 					if (result.kind === "block") return result;
 				}
 				return runSiteCheckWithRescan(c, deps, scriptScan, scanProbeForCall, () =>
@@ -735,6 +740,7 @@ export default function (pi: ExtensionAPI) {
 					runsFiles: fileHashes(files),
 					skipSessionAllow:
 						fed.decideAgain ||
+						(effMode === "auto" && fed.facts.length > 0) ||
 						(taint.tainted &&
 							(scriptScan ? reachesNetwork(scriptScan) : extractDestinations(call).hosts.length > 0)),
 					siteStage,
@@ -828,7 +834,7 @@ export default function (pi: ExtensionAPI) {
 			config.browser,
 			observed,
 		);
-	pi.on("turn_start", () => background.taken());
+	pi.on("turn_start", (_event, ctx) => background.taken(ctx));
 	// Not in the types of older versions of pi, which never fire it.
 	(pi.on as (event: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void>) => void)(
 		"agent_before_settle",

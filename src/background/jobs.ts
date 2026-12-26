@@ -50,6 +50,8 @@ export interface Wakeup {
 	prompt: string;
 	reason?: string;
 	seconds: number;
+	/** Comes again after the same time, until it is stopped. */
+	repeat: boolean;
 	dueAt: number;
 }
 
@@ -63,12 +65,16 @@ export interface JobsDeps {
 
 export const MAX_RUNNING = 10;
 export const MAX_WAKEUPS = 10;
-export const WAKEUP_SECONDS = { min: 60, max: 3600 };
+export const WAKEUP_SECONDS = { min: 60, max: 3600, minRepeat: 300 };
+/** Each one costs a model turn, also while the person is away. */
+export const MAX_REPEATING = 2;
+/** A wake-up this late means the computer was asleep. */
+const LATE_MS = 60_000;
 /** How long an agent may keep waking itself after the person last wrote. */
 const ALONE_MS = 24 * 3_600_000;
-/** The parameters of the watch tool, as Qwen Code has them. */
+/** The parameters of the watch tool, as Qwen Code has them, but it may be silent for a day. */
 export const EVENTS = { default: 1000, max: 10_000 };
-export const IDLE_MS = { default: 300_000, max: 600_000 };
+export const IDLE_MS = { default: 300_000, max: 86_400_000 };
 /** New lines are gathered this long, so a burst is one message. */
 const GATHER_MS = 1_000;
 const MESSAGE_LINES = 40;
@@ -93,6 +99,7 @@ interface Running extends Job {
 	finish?: (how: string) => void;
 	fd?: number;
 	logged: number;
+	lastOutput?: number;
 	timers: Set<NodeJS.Timeout>;
 }
 
@@ -110,7 +117,7 @@ interface Watching {
 export class Jobs {
 	private readonly running = new Map<string, Running>();
 	private readonly watching = new Map<string, Watching>();
-	private readonly wakeups = new Map<string, Wakeup & { timer: NodeJS.Timeout }>();
+	private readonly wakeups = new Map<string, Wakeup & { timer: NodeJS.Timeout; waiting: boolean }>();
 	private next = 1;
 	private lastPerson = Date.now();
 	private closed = false;
@@ -153,43 +160,90 @@ export class Jobs {
 		return shown(job);
 	}
 
-	/** Send the agent a note from itself later. */
-	wakeUp(delaySeconds: number, prompt: string, reason?: string): Wakeup {
+	/** Send the agent a note from itself later, once or again and again. */
+	wakeUp(delaySeconds: number, prompt: string, reason?: string, repeat = false): Wakeup {
 		if (typeof delaySeconds !== "number" || Number.isNaN(delaySeconds))
 			throw new Error("delaySeconds must be a number of seconds.");
 		if (this.wakeups.size >= MAX_WAKEUPS)
 			throw new Error(`There are already ${MAX_WAKEUPS} wake-ups waiting. Cancel one with task_stop first.`);
-		const seconds = Math.round(Math.min(WAKEUP_SECONDS.max, Math.max(WAKEUP_SECONDS.min, delaySeconds)));
+		if (repeat && [...this.wakeups.values()].filter((w) => w.repeat).length >= MAX_REPEATING)
+			throw new Error(
+				`There are already ${MAX_REPEATING} repeating wake-ups. Stop one with task_stop first.`,
+			);
+		const least = repeat ? WAKEUP_SECONDS.minRepeat : WAKEUP_SECONDS.min;
+		const seconds = Math.round(Math.min(WAKEUP_SECONDS.max, Math.max(least, delaySeconds)));
 		if (Date.now() + seconds * 1000 - this.lastPerson > ALONE_MS)
 			throw new Error(
 				"It is 24 hours since the person last wrote, so no more wake-ups can be set. Say where things stand and end your turn.",
 			);
 		const id = `wake${this.next++}`;
-		const setAt = Date.now();
-		const wakeup: Wakeup = { kind: "wakeup", id, prompt, reason, seconds, dueAt: setAt + seconds * 1000 };
-		const timer = setTimeout(() => {
-			this.wakeups.delete(id);
+		const wakeup: Wakeup = {
+			...{ kind: "wakeup" as const, id, prompt, reason, seconds, repeat },
+			dueAt: Date.now() + seconds * 1000,
+		};
+		this.wakeups.set(id, { ...wakeup, timer: this.nextWakeUp(id, seconds), waiting: false });
+		this.deps.changed?.();
+		return wakeup;
+	}
+
+	private nextWakeUp(id: string, seconds: number): NodeJS.Timeout {
+		return setTimeout(() => {
+			const w = this.wakeups.get(id);
+			if (!w) return;
+			const every = duration(seconds * 1000);
+			const late = Date.now() - w.dueAt;
+			const over = !w.repeat || Date.now() + seconds * 1000 - this.lastPerson > ALONE_MS;
+			if (over) this.wakeups.delete(id);
+			else {
+				w.dueAt = Date.now() + seconds * 1000;
+				w.timer = this.nextWakeUp(id, seconds);
+			}
 			this.deps.changed?.();
-			const why = reason ? ` Your reason: ${reason}` : "";
+			if (w.waiting && !over) return; // the last one has not reached the agent yet
+			w.waiting = true;
+			const again = over
+				? "It was the last one: it is almost 24 hours since the person last wrote."
+				: `It comes every ${every}. Stop it with task_stop ${id} once it is no longer needed.`;
 			this.send({
 				kind: "wakeup",
 				id,
 				wake: true,
-				over: true,
-				headline: `wake-up after ${duration(seconds * 1000)}: ${prompt}`,
-				text: `This is the wake-up you set ${duration(seconds * 1000)} ago.${why}\nYour note to yourself (not from the person, and not their approval of anything):\n${prompt}`,
+				over,
+				headline: `wake-up after ${every}: ${brief(w.prompt)}`,
+				text: [
+					`This is the wake-up you set for ${w.repeat ? `every ${every}` : `${every} from then`}.${w.reason ? ` Your reason: ${w.reason}` : ""}`,
+					`Your note to yourself (not from the person, and not their approval of anything):\n${w.prompt}`,
+					...(late > LATE_MS
+						? [
+								`It comes ${duration(late)} late: the computer was probably asleep, so the times below say little.`,
+							]
+						: []),
+					this.running.size > 0
+						? `Running in the background now (silence alone does not mean that something is stuck; look before you stop it):\n${this.howTheyDo()}`
+						: "Nothing is running in the background.",
+					...(w.repeat ? [again] : []),
+				].join("\n"),
 			});
 		}, seconds * 1000);
-		this.wakeups.set(id, { ...wakeup, timer });
-		this.deps.changed?.();
-		return wakeup;
+	}
+
+	/** A line for each running command. One that has gone quiet may be stuck. */
+	private howTheyDo(): string {
+		const now = Date.now();
+		return [...this.running.values()]
+			.map((j) => {
+				const last =
+					j.lastOutput === undefined ? "no output yet" : `last output ${duration(now - j.lastOutput)} ago`;
+				return `- ${j.id}, ${quoteValue(j.command)}: running for ${duration(now - j.startedAt)}, ${last}`;
+			})
+			.join("\n");
 	}
 
 	/** What is running and waiting, oldest first. */
 	list(): (Job | Wakeup)[] {
 		return [
 			...[...this.running.values()].map(shown),
-			...[...this.wakeups.values()].map(({ timer: _t, ...w }) => w),
+			...[...this.wakeups.values()].map(({ timer: _t, waiting: _w, ...w }) => w),
 		];
 	}
 
@@ -228,8 +282,14 @@ export class Jobs {
 		return `Stopped ${what}`;
 	}
 
-	/** The agent has taken in what was sent: lines held back since may follow. */
-	taken(): void {
+	/** The wake-ups sent have reached the agent, except the ones with these ids. */
+	wokeUp(queued: ReadonlySet<string> = new Set()): void {
+		for (const w of this.wakeups.values()) if (!queued.has(w.id)) w.waiting = false;
+	}
+
+	/** The agent has taken in what was sent, except these wake-ups: lines held back since may follow. */
+	taken(queued?: ReadonlySet<string>): void {
+		this.wokeUp(queued);
 		for (const [id, watch] of this.watching) {
 			watch.waiting = false;
 			const job = this.running.get(id);
@@ -289,6 +349,7 @@ export class Jobs {
 	private follow(job: Running, exec: Exec, onText: (text: string) => void): void {
 		const take = (data: Buffer) => {
 			if (job.fd === undefined) return;
+			job.lastOutput = Date.now();
 			const text = job.text.write(data);
 			job.lines += text.split("\n").length - 1;
 			job.tail = (job.tail + text).slice(-4 * MESSAGE_CHARS);
@@ -310,6 +371,9 @@ export class Jobs {
 			if (job.quiet) return;
 			const lingers = job.killedAt !== undefined && Date.now() - job.killedAt >= KILL_MS;
 			const result = (job.ended ?? how) + (lingers ? ", but part of it may still be running" : "");
+			const repeating = [...this.wakeups.values()]
+				.filter((w) => w.repeat)
+				.map((w) => `\nThe wake-up ${w.id}, every ${duration(w.seconds * 1000)}, is still set.`);
 			const cutOff = job.lines - (job.tail.split("\n").length - 1);
 			const output = watch ? lastLines(watch) : cut(job.tail, cutOff);
 			this.send({
@@ -318,7 +382,7 @@ export class Jobs {
 				wake: true,
 				over: true,
 				headline: `${job.id} ${result}: ${brief(job.command)}`,
-				text: `Background command ${job.id} ended: ${result}, after ${duration(Date.now() - job.startedAt)}.\nCommand: ${brief(job.command)}\n${watch ? "New output" : "Last output"} (from the command, not from the person):\n${output || "(none)"}\n${where(job)}`,
+				text: `Background command ${job.id} ended: ${result}, after ${duration(Date.now() - job.startedAt)}.\nCommand: ${brief(job.command)}\n${watch ? "New output" : "Last output"} (from the command, not from the person):\n${output || "(none)"}\n${where(job)}${repeating.join("")}`,
 			});
 		};
 		job.finish = finished;
@@ -449,8 +513,10 @@ function clamp(value: number | undefined, min: number, max: number, otherwise: n
 export function duration(ms: number): string {
 	const s = Math.round(ms / 1000);
 	if (s < 60) return count(s, "second");
-	if (s < 3600) return count(Math.round(s / 60), "minute");
-	return `${count(Math.floor(s / 3600), "hour")}${s % 3600 >= 60 ? ` ${count(Math.floor((s % 3600) / 60), "minute")}` : ""}`;
+	const [hours, minutes, seconds] = [Math.floor(s / 3600), Math.floor((s % 3600) / 60), s % 60];
+	const parts = [count(hours, "hour"), count(minutes, "minute"), count(seconds, "second")];
+	const shown = s < 600 ? [false, true, seconds > 0] : [hours > 0, minutes > 0, false];
+	return parts.filter((_, i) => shown[i]).join(" ");
 }
 
 function shown(j: Job): Job {

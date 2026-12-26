@@ -10,7 +10,7 @@ It’s a way to learn what the agent is doing, and to come to trust the process 
 pi install git:github.com/jesseslone/pi-guru
 ```
 
-This is a test version, 0.3.2-beta.4. To use the last full release instead, see [Going back to 0.3.1](#going-back-to-031).
+This is a test version, 0.3.2-beta.5. To use the last full release instead, see [Going back to 0.3.1](#going-back-to-031).
 
 Then start pi as usual. By default the judge runs quietly: it approves routine low- and medium-risk changes and gates anything higher, so you are only stopped for the calls worth stopping for. When you are stopped, the gate appears with Explain first - press Enter to read what the change does, then choose Approve or Deny. Two commands to know from the start:
 
@@ -204,7 +204,7 @@ The benchmark is a comparison between runs on the same records. It is not a cert
 
 ## Background work
 
-The agent can now start a long-running command, such as a test suite or a server, and keep working (or end its turn) while it runs. It is told when the command finishes, with its last output. It can also watch a command that keeps printing, such as a log, and be woken up by new lines. And it can set itself a wake-up, from one minute to one hour, to check on something like a deploy.
+The agent can now start a long-running command, such as a test suite or a server, and keep working (or end its turn) while it runs. It is told when the command finishes, with its last output. It can also watch a command that keeps printing, such as a log, and be woken up by new lines. And it can set itself a wake-up, once or every so often, to check that long work such as a subagent has not stalled.
 
 A background command goes through the same checks as any other command before it starts. The judge is told that a wake-up is the agent's own note to itself, so it never counts as you approving anything.
 

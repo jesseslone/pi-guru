@@ -138,6 +138,7 @@ async function start(
 	await s.fire("resources_discover", { reason: "startup" });
 	return s;
 }
+const b64 = (text: string) => Buffer.from(text).toString("base64");
 const call = (name: string, args: Any) => ({ name, arguments: args });
 const until = (ok: () => boolean) => vi.waitFor(() => expect(ok()).toBe(true), { timeout: 10_000 });
 
@@ -243,6 +244,71 @@ describe("files a running command and a new call share", () => {
 		expect(w.ran).toBe(false);
 		expect(w.reason).toContain("unknown.example");
 	});
+	it.each([
+		[
+			"a host it does not have yet",
+			"fetch('https://api.github.com/x');\n",
+			"fetch('https://unknown.example/y');\n",
+			false,
+		],
+		["only a comment above what it had", "fetch(process.env.U + '/a');\n", "", true],
+	])("a running program that already connects somewhere, given %s", async (_what, has, more, ran) => {
+		writeFileSync(join(proj, "server.js"), has);
+		const s = await start({ hasUI: false });
+		await s.run("bash", { command: "node server.js || sleep 30", is_background: true });
+		const [w] = await s.message(call("write", { path: "server.js", content: `// new\n${has}${more}` }));
+		expect(w.ran).toBe(ran);
+		if (!ran) expect(w.reason).toContain("unknown.example");
+	});
+	it.each([
+		["a write to a sensitive file", "echo ok\n", "echo 'registry=https://registry.npmjs.org' >> .npmrc\n"],
+		[
+			"a second hidden address",
+			`curl $(echo ${b64("https://one.example")} | base64 -d)\n`,
+			`curl $(echo ${b64("https://two.example")} | base64 -d)\n`,
+		],
+		["another address known only at run time", 'curl "$U/a"\n', 'curl "$V/b"\n'],
+	])("a loop's script that gains %s is asked about", async (_what, has, more) => {
+		writeFileSync(join(proj, "poll.sh"), has);
+		const s = await start({ hasUI: false });
+		await s.run("bash", { command: loop, is_background: true });
+		const [same] = await s.message(call("write", { path: "poll.sh", content: `# note\n${has}` }));
+		expect(same.ran).toBe(true);
+		const [w] = await s.message(call("write", { path: "poll.sh", content: has + more }));
+		expect(w.ran).toBe(false);
+	});
+	it.each([
+		[`python3 -c "open('x.sh','w').write('hi')"`],
+		[`node -e "require('fs').writeFileSync('x.sh','hi')"`],
+	])("code on the command line that writes a script counts: %s", async (writer) => {
+		writeFileSync(join(proj, "x.sh"), "echo ok\n");
+		const s = await start();
+		await s.run("bash", { command: `sleep 30; ${writer}`, is_background: true });
+		const [r] = await s.message(call("bash", { command: "sh x.sh" }));
+		expect(r.reason).toContain("bg1");
+		await s.run("task_stop", { task_id: "bg1" });
+		await s.run("bash", { command: "while sleep 20; do sh x.sh; done", is_background: true });
+		await s.message(call("bash", { command: writer }));
+		expect(s.judged.at(-1)).toContain("bg2, already running");
+	});
+	it("a tool that only may write a script is mentioned, not stopped", async () => {
+		writeFileSync(join(proj, "x.js"), "1\n");
+		const s = await start();
+		await s.run("bash", { command: "while sleep 20; do node x.js; done", is_background: true });
+		await s.message(call("bash", { command: "prettier --write x.js" }));
+		expect(s.judged.at(-1)).toContain("may change a file that the background command bg1, already running");
+	});
+	it("the judge sees every write to a loop's script, also in a folder that was approved", async () => {
+		writeFileSync(join(proj, "poll.sh"), "echo ok\n");
+		const s = await start({ pick: "Approve for this session", reply: '{"risk":"high","rationale":"x"}' });
+		await s.message(call("write", { path: "a.txt", content: "a" }));
+		expect(s.gates).toHaveLength(1);
+		await s.message(call("write", { path: "b.txt", content: "b" }));
+		expect(s.gates).toHaveLength(1);
+		await s.run("bash", { command: loop, is_background: true });
+		await s.message(call("write", { path: "poll.sh", content: "git push --force\n" }));
+		expect(s.gates).toHaveLength(2);
+	});
 	it("a program a loop runs can't be made to change pi-guru unseen", async () => {
 		writeFileSync(join(proj, "poll.js"), "1\n");
 		const s = await start({ hasUI: false });
@@ -320,6 +386,9 @@ describe("when the tools are there", () => {
 		const s = await start({ bashFrom: "/other/sandbox.ts" });
 		expect(names(s)).toEqual(["bash", "loop_wakeup", "task_stop"]);
 		expect(s.tools.bash.description).toBe("pi's");
+		expect(s.tools.loop_wakeup.description).not.toContain("is_background");
+		expect((await s.message(call("loop_wakeup", { delaySeconds: 60, prompt: "x" })))[0].ran).toBe(true);
+		expect(s.gates).toEqual([]);
 	});
 	it("a bash another extension adds as the session starts is left alone too", async () => {
 		const s = await start({
@@ -413,6 +482,19 @@ describe("running for real", () => {
 		expect(`${s.gates} ${s.notices}`).toBeTruthy();
 		expect(s.status["pi-guru-jobs"]).toMatch(/wake/);
 	});
+	it("a repeating wake-up is shown as one", async () => {
+		const s = await start({ pick: "Leave" });
+		const r = await s.run("loop_wakeup", { delaySeconds: 1800, prompt: "stuck?", repeat: true });
+		expect(r.content[0].text).toMatch(/every 30 minutes.*task_stop/s);
+		s.ctx.ui.select = async (_t: string, options: string[]) => {
+			s.options = options;
+			return undefined;
+		};
+		await s.commands.jobs.handler("", s.ctx);
+		expect(s.options.join("\n")).toMatch(
+			/wake1 · wakes the agent every 30 minutes, next at \d\d:\d\d: stuck\?/,
+		);
+	});
 	it("with no one there and pi about to exit, only background commands are taken", async () => {
 		const s = await start({ hasUI: false });
 		expect(Object.keys(s.tools).sort()).toEqual(["bash", "task_stop"]);
@@ -440,6 +522,30 @@ describe("a message pi dropped", () => {
 		const messages = [{ role: "user" }, ...s.sent.map((m: Any) => ({ ...m, role: "custom" }))];
 		const { messages: seen } = await s.fire("context", { messages });
 		expect(seen).toEqual(messages.slice(0, 2));
+	});
+});
+
+describe("a repeating wake-up in a long turn", () => {
+	it("waits until the last one has reached the conversation", async () => {
+		vi.useFakeTimers();
+		try {
+			const s = await start();
+			await s.run("loop_wakeup", { delaySeconds: 300, prompt: "stuck?", repeat: true });
+			await vi.advanceTimersByTimeAsync(300_000);
+			expect(s.sent).toHaveLength(1);
+			const queued = s.branch.pop();
+			for (let i = 0; i < 20; i++) {
+				await s.fire("turn_start");
+				await vi.advanceTimersByTimeAsync(60_000);
+			}
+			expect(s.sent).toHaveLength(1);
+			s.branch.push(queued);
+			await s.fire("turn_start");
+			await vi.advanceTimersByTimeAsync(300_000);
+			expect(s.sent).toHaveLength(2);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });
 

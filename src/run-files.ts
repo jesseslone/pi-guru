@@ -139,12 +139,12 @@ function writtenBy(call: ToolCallBlock, ctx: ProtectContext, sure = false): Writ
 			// A tool nobody knows, and code that writes something, may have written any file they name.
 			const code = (inlineCode(c) ?? []).filter((t) => CODE_WRITES.test(t)).flatMap(quotedStrings);
 			const maybe = [
-				...mayChange(c, ctx.home).map((m) => m.path),
+				...(sure ? [] : mayChange(c, ctx.home).map((m) => m.path)),
 				...code.filter((s) => /[./]/.test(s)).flatMap((s) => resolveIn(s, c.cwd, ctx.home)),
 			];
 			return [
 				...known.map((t) => ({ path: fold(realPath(t.path)), tree: t.touch === "tree" })),
-				...(sure ? [] : maybe).map((path) => ({ path: fold(realPath(path)), tree: false })),
+				...maybe.map((path) => ({ path: fold(realPath(path)), tree: false })),
 			];
 		});
 	}
@@ -183,7 +183,7 @@ export function sameMessageBlock(
 	ctx: ProtectContext,
 	readFile: ReadFile,
 	o: {
-		who?: string /** Only files a call surely writes, not those an unknown tool may write. */;
+		who?: string /** Leave out the files a tool nobody knows may have written. */;
 		sure?: boolean;
 	} = {},
 ): string | undefined {

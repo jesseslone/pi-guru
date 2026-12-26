@@ -13,11 +13,32 @@ import { readCall } from "../picture.ts";
 import type { NormalizedCall } from "../pipeline.ts";
 import { fold, type ProtectContext, realPath, resolveWritePath } from "../protect.ts";
 import { runFiles, sameMessageBlock, scriptFacts } from "../run-files.ts";
+import type { Unknown } from "../scan/engine.ts";
 import type { ScanProbe } from "../scan/resolve.ts";
 import type { ScriptScan } from "../scan/scan.ts";
 import { brief, type Job } from "./jobs.ts";
 
 type ReadFile = NonNullable<ScanProbe["readFile"]>;
+
+/** For the judge: a running command that may be changing a file `run` runs, though pi-guru can't tell. */
+export function maybeChanging(
+	run: string | string[],
+	jobs: readonly Job[],
+	ctx: ProtectContext,
+	readFile: ReadFile,
+): Fact[] {
+	return jobs
+		.filter((job) => {
+			const call = { id: job.id, name: "bash", arguments: { command: job.command } };
+			return sameMessageBlock(run, "", [call], ctx, readFile) !== undefined;
+		})
+		.map((job) => ({
+			id: "may-be-changing",
+			text: `runs a file that the background command ${job.id}, still running, may change`,
+			severity: "info" as const,
+			evidence: brief(job.command),
+		}));
+}
 
 /** A command still running that writes a file `run` runs: what pi-guru reads now may not be what runs. */
 export function jobToWaitFor(
@@ -74,15 +95,18 @@ export function fedJobs(
 		? { id: "call", name: "write", arguments: { path: call.filePath, content } }
 		: { id: "call", name: "bash", arguments: { command: call.command } };
 	for (const job of jobs) {
-		if (!sameMessageBlock(job.command, job.id, [self], ctx, readFile, { sure: !known })) continue;
+		const uses = (sure: boolean) =>
+			sameMessageBlock(job.command, job.id, [self], ctx, readFile, { sure }) !== undefined;
+		const sure = uses(!known);
+		if (!sure && (known || !uses(false))) continue;
 		out.facts.push({
 			id: "feeds-background",
-			text: `changes a file that the background command ${job.id}, already running, may run without another check`,
+			text: `${sure ? "changes" : "may change"} a file that the background command ${job.id}, already running, may run without another check`,
 			severity: "info",
 			evidence: brief(job.command),
 		});
 		if (!known) {
-			out.decideAgain = true;
+			out.decideAgain ||= sure;
 			continue;
 		}
 		const before = look(job.command, rules, ctx, probe);
@@ -92,12 +116,11 @@ export function fedJobs(
 				out.denials.push(`the background command ${job.id}, already running, may then run this: ${reason}`);
 		const key = (f: Fact) => `${f.id} ${f.text} ${f.evidence}`;
 		const old = new Set(before.facts.map(key));
-		const fresh = after.facts.filter((f) => factFloor(f) !== undefined && !old.has(key(f)));
-		out.facts.push(...fresh);
-		const places = new Set(before.places);
-		const reaches = after.places.some((p) => !places.has(p));
-		if (reaches) out.reaches.push({ command: job.command, scan: after.scan });
-		out.decideAgain ||= fresh.length > 0 || reaches;
+		const risks = after.facts.filter((f) => factFloor(f) !== undefined && !old.has(key(f)));
+		out.facts.push(...risks);
+		const scan = onlyNew(before.scan, after.scan);
+		if (scan) out.reaches.push({ command: job.command, scan });
+		out.decideAgain ||= risks.length > 0 || scan !== undefined;
 	}
 	return out;
 }
@@ -110,13 +133,41 @@ function look(command: string, rules: CompiledRule[], ctx: ProtectContext, probe
 		scan,
 		denials: hardDenials(command, rules, ctx, reading),
 		facts: [...assess(normalizeBash(command), ctx, picture).facts, ...scriptFacts(files, ctx)],
-		places: [
-			...scan.hosts.map((h) => `host ${h.host}`),
-			...scan.unknowns.map((u) => `unknown ${JSON.stringify(u)}`),
-			...(scan.dynamicTarget ? ["a target put together as it runs"] : []),
-			...(scan.obfuscated ? ["hidden code"] : []),
-		],
 	};
+}
+
+/** What a scan finds that an earlier one did not. A line that only moved is not new. */
+function onlyNew(before: ScriptScan, after: ScriptScan): ScriptScan | undefined {
+	const line = (scan: ScriptScan, u: Unknown) =>
+		scan.sources
+			.find((s) => s.origin === u.origin)
+			?.source.split("\n")
+			[u.line - 1]?.trim();
+	const unknown = (scan: ScriptScan) => (u: Unknown) => `${u.origin} ${u.reason} ${line(scan, u)}`;
+	const hosts = fresh(before.hosts, after.hosts, (h) => `${h.host.ascii} ${h.encoded}`);
+	const unknowns = fresh(before.unknowns, after.unknowns, unknown(before), unknown(after));
+	const risky = fresh(before.risky, after.risky, (r) => `${r.kind} ${r.label} ${r.evidence} ${r.encoded}`);
+	const written = fresh(before.written, after.written, (path) => path);
+	const obfuscated =
+		hosts.some((h) => h.obfuscated) || risky.some((r) => r.obfuscated && r.kind === "network-api");
+	if (hosts.length + unknowns.length + written.length === 0 && !obfuscated) return undefined;
+	const dynamicTarget = unknowns.some((u) => !u.unread);
+	return { ...after, hosts, unknowns, risky, written, commandHosts: [], obfuscated, dynamicTarget };
+}
+
+/** The items of `after` that `before` does not have, each as often as it is there. */
+function fresh<T>(
+	before: readonly T[],
+	after: readonly T[],
+	key: (item: T) => string,
+	keyAfter: (item: T) => string = key,
+): T[] {
+	const left = before.map(key);
+	return after.filter((item) => {
+		const at = left.indexOf(keyAfter(item));
+		if (at !== -1) left.splice(at, 1);
+		return at === -1;
+	});
 }
 
 /** What the file holds after the call. */

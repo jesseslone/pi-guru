@@ -181,6 +181,15 @@ describe("a watched command", () => {
 		await pass(10);
 		expect(sent.at(-1)?.text).toContain("no output for 5 minutes");
 	});
+	it("can be allowed a day of silence, for something that is rarely news", async () => {
+		const c = command();
+		jobs.watch("poll for new issues", c.exec, { idleMs: 86_400_000 });
+		await pass(23 * 3_600_000);
+		expect(c.state.killed).toBe(false);
+		c.print("#7 It crashes\n");
+		await pass(1_100);
+		expect(sent[0].text).toContain("#7 It crashes");
+	});
 	it("stops after the number of lines asked for", async () => {
 		const c = command();
 		jobs.watch("noisy", c.exec, { maxEvents: 3 });
@@ -225,6 +234,81 @@ describe("a wake-up", () => {
 		await pass(3_600_000);
 		expect(sent).toHaveLength(1);
 		expect(jobs.list()).toEqual([]);
+	});
+	it("can repeat, until it is stopped", async () => {
+		const w = jobs.wakeUp(1800, "is the subagent stuck?", undefined, true);
+		for (let i = 1; i <= 3; i++) {
+			await pass(1_800_000);
+			jobs.taken();
+			expect(sent).toHaveLength(i);
+			expect(sent[i - 1]).toMatchObject({ kind: "wakeup", id: w.id, wake: true, over: false });
+		}
+		expect(sent[2].text).toContain("every 30 minutes");
+		expect(jobs.list()).toMatchObject([{ id: w.id, dueAt: Date.now() + 1_800_000 }]);
+		jobs.stop(w.id, "agent");
+		await pass(7_200_000);
+		expect(sent).toHaveLength(3);
+	});
+	it("does not pile up while the last one is still queued, however many turns go by", async () => {
+		const w = jobs.wakeUp(300, "check", undefined, true);
+		for (let i = 0; i < 100; i++) {
+			await pass(60_000);
+			if (sent.length > 0) jobs.taken(new Set([w.id]));
+		}
+		expect(sent).toHaveLength(1);
+		jobs.taken();
+		await pass(300_000);
+		expect(sent).toHaveLength(2);
+	});
+	it("that repeats comes at most every five minutes, and there are at most two", () => {
+		expect(jobs.wakeUp(60, "a", undefined, true).seconds).toBe(300);
+		jobs.wakeUp(600, "b", undefined, true);
+		expect(() => jobs.wakeUp(600, "c", undefined, true)).toThrow(/2 repeating/);
+		expect(jobs.wakeUp(90, "once").seconds).toBe(90);
+	});
+	it("says when there is nothing left to check on", async () => {
+		const c = command();
+		jobs.run("pi -p x", c.exec);
+		const w = jobs.wakeUp(300, "stuck?", undefined, true);
+		c.end(0);
+		await pass(10);
+		expect(sent[0].text).toContain(`${w.id}, every 5 minutes, is still set`);
+		await pass(300_000);
+		expect(sent[1].text).toContain("Nothing is running in the background");
+	});
+	it("says so when it comes far too late, as after a night's sleep", async () => {
+		const c = command();
+		jobs.run("pi -p x", c.exec);
+		c.print("x\n");
+		jobs.wakeUp(600, "stuck?");
+		vi.setSystemTime(Date.now() + 8 * 3_600_000);
+		await pass(600_000);
+		expect(sent[0].text).toMatch(/8 hours late.*asleep/);
+	});
+	it("that repeats ends a day after the person last wrote, and says so", async () => {
+		jobs.wakeUp(3600, "check", undefined, true);
+		for (let i = 0; i < 30; i++) {
+			await pass(3_600_000);
+			jobs.taken();
+		}
+		expect(sent).toHaveLength(24);
+		expect(sent[23]).toMatchObject({ over: true });
+		expect(sent[23].text).toContain("the last one");
+		expect(jobs.list()).toEqual([]);
+	});
+	it("says how what is running is doing, so a stall shows", async () => {
+		const c = command();
+		const quiet = command();
+		jobs.run("pi -p 'do the slice'", c.exec);
+		jobs.watch("tail -f app.log", quiet.exec, { idleMs: 7_200_000 });
+		await pass(600_000);
+		c.print("step 1\n");
+		jobs.wakeUp(3600, "stuck?");
+		await pass(3_600_000);
+		expect(sent.at(-1)?.text).toMatch(
+			/bg1, "pi -p 'do the slice'": running for 1 hour 10 minutes, last output 1 hour ago/,
+		);
+		expect(sent.at(-1)?.text).toMatch(/bg2, "tail -f app.log": running for 1 hour 10 minutes, no output yet/);
 	});
 	it("is kept between one minute and one hour", async () => {
 		expect(jobs.wakeUp(1, "a").seconds).toBe(60);

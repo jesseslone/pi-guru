@@ -48,10 +48,22 @@ const DELIVERY_MS = 500;
 const MESSAGES = { job: JOB_MESSAGE, wakeup: WAKEUP_MESSAGE, stopped: STOPPED_MESSAGE };
 const STATUS_KEY = "pi-guru-jobs";
 
-const WAKEUP_ABOUT =
-	"Set a wake-up: end your turn now and be sent your own note after a delay. Use it to check on something that nothing will report to you, such as a CI run or a deploy, instead of sleeping or polling. You are told on your own when a background command ends, so don't set one for that. One time only; set another to keep going. Lost when pi closes.";
+/** With `waits`: this session can run commands in the background as well. */
+const wakeupAbout = (waits: boolean) =>
+	[
+		"Be sent your own note after a delay, once or, with repeat, again and again (at least 5 minutes apart) until you stop it or 24 hours after the person last wrote. End your turn after setting it.",
+		waits
+			? "Its main use is to check that long work, such as a subagent, has not stalled. The note comes with how long each background command has run and when it last printed something. Silence alone proves nothing: many commands print only at the end, so look at the files it writes, its log or its processes before you stop it. Stop a repeating wake-up once the work is done."
+			: "Use it to look again later at something that will not report to you. Stop a repeating wake-up once it has served its purpose.",
+		...(waits
+			? [
+					"Each wake-up costs a turn. To wait for something a command can test, such as a CI run or a deploy, use a loop with bash and is_background instead. You are told on your own when a background command ends.",
+				]
+			: ["Each wake-up costs a turn."]),
+		"Lost when pi closes.",
+	].join(" ");
 const STOP_ABOUT = "Stop a background command or a monitor, or cancel a wake-up, by its id (bg1, wake2).";
-const MONITOR_ABOUT = `Run a command that keeps printing, such as \`tail -f app.log\` or a polling loop, and be woken with its new lines while you do something else or have ended your turn. Print only what matters: filter with grep --line-buffered. It is stopped after max_events lines (default ${EVENTS.default}) or idle_timeout_ms without output (default 5 minutes). For a command you only need the result of, use bash with is_background: true.`;
+const MONITOR_ABOUT = `Run a command that keeps printing, and be woken with its new lines while you do something else or have ended your turn: \`tail -f app.log\`, or a loop that polls for something and prints only what is new, such as new issues. Print only what matters; filter with grep --line-buffered. It is stopped after max_events lines (default ${EVENTS.default}) or idle_timeout_ms without output (default 5 minutes): set that higher, up to 24 hours, for something that is rarely news. To be told once, when something is done or has become true, use bash with is_background: true.`;
 
 interface ToolText {
 	content: { type: "text"; text: string }[];
@@ -97,11 +109,12 @@ export class Background {
 			[WAKEUP_MESSAGE, "wake-up"],
 		])
 			registerRenderer(this.pi, type, label);
-		if (this.mayRunCommands()) {
+		const runs = this.mayRunCommands();
+		if (runs) {
 			this.addBash(exits(ctx));
 			if (!exits(ctx)) this.addMonitor();
 		}
-		if (!exits(ctx)) this.addWakeup();
+		if (!exits(ctx)) this.addWakeup(runs);
 		this.addStop();
 		this.sayWhatEnded(ctx);
 	}
@@ -129,9 +142,13 @@ export class Background {
 
 	/** Whether a call to this tool reaches ours, and not one of that name from another extension. */
 	owns(toolName: string): boolean {
-		const about = { loop_wakeup: WAKEUP_ABOUT, task_stop: STOP_ABOUT, monitor: MONITOR_ABOUT }[toolName];
+		const about = {
+			loop_wakeup: [wakeupAbout(true), wakeupAbout(false)],
+			task_stop: [STOP_ABOUT],
+			monitor: [MONITOR_ABOUT],
+		}[toolName];
 		if (about === undefined) return false;
-		return this.pi.getAllTools().some((t) => t.name === toolName && t.description === about);
+		return this.pi.getAllTools().some((t) => t.name === toolName && about.includes(t.description));
 	}
 
 	/** The background commands running now. */
@@ -139,8 +156,15 @@ export class Background {
 		return this.jobs.list().filter((i): i is Job => i.kind !== "wakeup");
 	}
 
-	taken(): void {
-		this.jobs.taken();
+	/** A turn starts: what was sent has reached the agent, unless pi still has it queued. */
+	taken(ctx: ExtensionContext): void {
+		this.jobs.taken(this.queued(ctx));
+	}
+
+	/** The wake-ups pi has not put in the conversation yet. */
+	private queued(ctx: ExtensionContext): Set<string> {
+		if (this.onTheWay.size > 0) this.arrived(ctx);
+		return new Set([...this.onTheWay.values()].filter((w) => w.kind === "wakeup").map((w) => w.id));
 	}
 
 	personWrote(): void {
@@ -164,7 +188,7 @@ export class Background {
 	/** The agent is done for now. A message that never arrived, such as one Esc took off the queue, goes again. */
 	settled(aborted: boolean, ctx: ExtensionContext): void {
 		// After Esc, new output waits until the person writes: `turn_start` lets it through.
-		if (!aborted) this.jobs.taken();
+		if (!aborted) this.taken(ctx);
 		clearTimeout(this.check);
 		if (this.onTheWay.size === 0) return;
 		this.check = setTimeout(() => {
@@ -173,6 +197,7 @@ export class Background {
 				this.arrived(ctx);
 				for (const [message, wake] of [...this.onTheWay])
 					this.send({ ...wake, wake: wake.wake && !aborted }, message);
+				this.jobs.wokeUp(this.queued(ctx));
 			} catch {
 				// The session was replaced meanwhile.
 			}
@@ -277,7 +302,7 @@ export class Background {
 			...own,
 			promptGuidelines: [
 				...(own.promptGuidelines ?? []),
-				"Set is_background: true on bash for anything that takes more than about a minute, and for servers. You are told when it ends, with its last output: do other work or end your turn, and don't sleep or poll for it. Don't use & or nohup.",
+				"Set is_background: true on bash for anything that takes more than about a minute, and for servers. You are told when it ends, with its last output: do other work or end your turn, and don't sleep or poll for it. To wait for something, such as a CI run, run a loop that ends when it is true this way: until <it has finished, whether it worked or not>; do sleep 30; done; <print the result>. Give such a loop a timeout, since it may never come true. Don't use & or nohup.",
 				...(exiting
 					? [
 							"This run ends only when the background commands of bash have ended: stop a server with task_stop once you are done with it.",
@@ -343,21 +368,31 @@ export class Background {
 		});
 	}
 
-	private addWakeup(): void {
+	private addWakeup(waits: boolean): void {
 		this.pi.registerTool({
 			name: "loop_wakeup",
 			label: "wake-up",
-			description: WAKEUP_ABOUT,
+			description: wakeupAbout(waits),
 			promptSnippet: "Wake yourself up later with a note",
 			parameters: Type.Object({
 				delaySeconds: Type.Number({ description: "Seconds from now, from 60 to 3600" }),
 				prompt: Type.String({ description: "The note you will get: what to check and what to do then" }),
 				reason: Type.Optional(Type.String({ description: "Why this delay, in one short sentence" })),
+				repeat: Type.Optional(
+					Type.Boolean({
+						description: "Come again after the same delay (300 or more) each time, until task_stop",
+					}),
+				),
 			}),
 			execute: async (_id, p) => {
-				const w = this.jobs.wakeUp(p.delaySeconds, p.prompt, p.reason);
+				const w = this.jobs.wakeUp(p.delaySeconds, p.prompt, p.reason, p.repeat === true);
 				this.track({ started: w.id });
-				return said(`Wake-up ${w.id} is set for ${duration(w.seconds * 1000)} from now. End your turn.`);
+				const time = duration(w.seconds * 1000);
+				return said(
+					w.repeat
+						? `Wake-up ${w.id} is set for every ${time}. End your turn. Stop it with task_stop when it is no longer needed.`
+						: `Wake-up ${w.id} is set for ${time} from now. End your turn.`,
+				);
 			},
 		});
 	}
@@ -417,7 +452,9 @@ const clock = (at: number) =>
 
 function describe(item: Job | Wakeup): string {
 	if (item.kind === "wakeup")
-		return visibleLine(`${item.id} · wakes the agent at ${clock(item.dueAt)}: ${item.prompt}`);
+		return visibleLine(
+			`${item.id} · wakes the agent ${item.repeat ? `every ${duration(item.seconds * 1000)}, next at` : "at"} ${clock(item.dueAt)}: ${item.prompt}`,
+		);
 	const what = item.kind === "watch" ? "watching" : "running";
 	return visibleLine(`${item.id} · ${what} for ${duration(Date.now() - item.startedAt)}: ${item.command}`);
 }

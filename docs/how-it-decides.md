@@ -108,15 +108,15 @@ The tools have the names and parameters Qwen Code uses.
 | Tool | What it does |
 |---|---|
 | `bash` with `is_background: true` | Starts the command and returns at once. The agent gets the exit code and last output when it ends. A `timeout` stops it. |
-| `monitor` | Starts a command and sends the agent its new lines, gathered into one message at a time and cut to the last 40. Stops after 1,000 lines (`max_events`) 5 minutes of silence (`idle_timeout_ms`), or 24 hours after you last wrote. |
-| `loop_wakeup` | Sends the agent its own note after 60 to 3,600 seconds, once. |
+| `monitor` | Starts a command and sends the agent its new lines, gathered into one message at a time and cut to the last 40. Stops after 1,000 lines (`max_events`) 5 minutes of silence (`idle_timeout_ms`, which can be set up to 24 hours), or 24 hours after you last wrote. |
+| `loop_wakeup` | Sends the agent its own note after 60 to 3,600 seconds, once or, with `repeat`, each time that long has passed. The note comes with how long each background command has run and when it last printed something, so a possible stall shows; silence alone proves nothing, and the agent is told so. A repeating one comes at most every 5 minutes and ends 24 hours after you last wrote. |
 | `task_stop` | Stops a background command or cancels a wake-up. |
 
 A command given to `bash` or `monitor` gets every check a `bash` command gets, and the gate says that it would run in the background. `loop_wakeup` and `task_stop` run nothing, so they pass without a question; what the agent does after waking is checked as usual. A command is checked once, when it starts. If a later write or edit changes a script a running command may use again, that command is read again with the new text: a hard deny stops the write, a site it would newly reach is asked about, and the judge is told. After a shell command that changes such a script the new text can't be known, so the judge is told that it changed. A call that runs a script a background command may be about to change is sent back until that command has ended.
 
 The judge sees a wake-up as a note the assistant wrote to itself, and what a background command prints as tool output. Neither counts as your words. When you stop something with `/jobs`, the judge is told that you did.
 
-At most 10 commands run and 10 wake-ups wait at a time. All output is kept in a file in your temporary folder, up to 50 MB for each command.
+At most 10 commands run and 10 wake-ups wait at a time, 2 of them repeating. All output is kept in a file in your temporary folder, up to 50 MB for each command.
 
 In a run with no one there (`pi -p`, JSON mode) pi exits when the agent is done, so there is no `monitor` or `loop_wakeup`. pi waits up to 30 minutes for background commands to finish first, and tells the agent what is still running so it can stop a server.
 
