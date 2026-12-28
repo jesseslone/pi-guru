@@ -10,7 +10,7 @@ It’s a way to learn what the agent is doing, and to come to trust the process 
 pi install git:github.com/jesseslone/pi-guru
 ```
 
-This is a test version, 0.3.2-beta.5. To use the last full release instead, see [Going back to 0.3.1](#going-back-to-031).
+This is a test version, 0.3.2-beta.6. To use the last full release instead, see [Going back to 0.3.1](#going-back-to-031).
 
 Then start pi as usual. By default the judge runs quietly: it approves routine low- and medium-risk changes and gates anything higher, so you are only stopped for the calls worth stopping for. When you are stopped, the gate appears with Explain first - press Enter to read what the change does, then choose Approve or Deny. Two commands to know from the start:
 

@@ -116,7 +116,7 @@ A command given to `bash` or `monitor` gets every check a `bash` command gets, a
 
 The judge sees a wake-up as a note the assistant wrote to itself, and what a background command prints as tool output. Neither counts as your words. When you stop something with `/jobs`, the judge is told that you did.
 
-At most 10 commands run and 10 wake-ups wait at a time, 2 of them repeating. All output is kept in a file in your temporary folder, up to 50 MB for each command.
+At most 10 commands run and 10 wake-ups wait at a time, 2 of them repeating. All output is kept in a file in your temporary folder, up to 50 MB for each command, and deleted when the session ends.
 
 In a run with no one there (`pi -p`, JSON mode) pi exits when the agent is done, so there is no `monitor` or `loop_wakeup`. pi waits up to 30 minutes for background commands to finish first, and tells the agent what is still running so it can stop a server.
 

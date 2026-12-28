@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 /** The real extension with a fake pi: background commands and wake-ups at the gate. Any command run is harmless. */
@@ -464,6 +464,17 @@ describe("running for real", () => {
 		});
 		await until(() => s.sent.length === 1);
 		expect(s.sent[0].content).toContain("id=s1");
+	});
+	it("the files with output go when the session does", async () => {
+		const s = await start();
+		const r = await s.run("bash", {
+			command: node("setInterval(()=>console.log('secret'),50)"),
+			is_background: true,
+		});
+		const log = /(\S+bg1\.log)/.exec(r.content[0].text)?.[1] ?? "";
+		await until(() => existsSync(log) && statSync(log).size > 0);
+		await s.fire("session_shutdown", { reason: "quit" });
+		expect(existsSync(dirname(log))).toBe(false);
 	});
 	it("task_stop and /jobs stop kill it", async () => {
 		const s = await start();

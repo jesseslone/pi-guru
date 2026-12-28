@@ -11,7 +11,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -229,6 +229,13 @@ export class Background {
 		clearTimeout(this.check);
 		this.jobs.close();
 		this.ctx = undefined;
+		if (this.folder === undefined) return;
+		try {
+			rmSync(this.folder, { recursive: true, force: true });
+		} catch {
+			// Something still holds it; it is in the temporary folder.
+		}
+		this.folder = undefined;
 	}
 
 	/** `/jobs`: what is running and waiting, to stop one; `/jobs stop <id>` or `/jobs stop all`. */
